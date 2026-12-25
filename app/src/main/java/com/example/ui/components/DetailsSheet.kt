@@ -69,7 +69,7 @@ fun DetailsSheet(
                 .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Title("Görünüm")
+            Title("Mesh görünümü")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RenderMode.entries.forEach { mode ->
                     FilterChip(

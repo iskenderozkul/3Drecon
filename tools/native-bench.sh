@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a native test and runs it on a connected device/emulator.
-#   tools/native-bench.sh <test.cpp> <arm64|x86_64> [cpp source dir] [args...]
+#   tools/native-bench.sh <test.cpp> <arm64|x86_64> [cpp source dir] [args...] [-- args...]
 # arm64 exercises the production Tango core; it also runs on x86_64 Android 14
 # emulators through their ARM translation. x86_64 exercises the fallback path.
 set -euo pipefail
@@ -33,6 +33,13 @@ if [ -n "$libs" ]; then
   "$adb" ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"} push "$(cygpath -w "$libs/libtango_3d_reconstruction.so" 2>/dev/null || echo "$libs/libtango_3d_reconstruction.so")" "$remote/" >/dev/null
 fi
 status=0
-"$adb" ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"} shell "cd $remote && chmod 755 $name && LD_LIBRARY_PATH=. ./$name $*" || status=$?
+# "--" separates argument sets, so one build can be run several times.
+script="cd $remote && chmod 755 $name && export LD_LIBRARY_PATH=. && ./$name"
+for a in "$@"; do
+  if [ "$a" = "--" ]; then script+=" && echo '--' && ./$name"; else script+=" $a"; fi
+done
+# PROFILE=1 samples the first run and lists the hottest functions.
+[ -n "${PROFILE:-}" ] && script="cd $remote && chmod 755 $name && export LD_LIBRARY_PATH=. && simpleperf record -e cpu-clock -f 500 -o p.data ./$name $* && simpleperf report -i p.data --sort symbol | head -45"
+"$adb" ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"} shell "$script" || status=$?
 "$adb" ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"} shell "rm -rf $remote"
 exit $status

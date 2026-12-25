@@ -42,7 +42,7 @@ class ReconSurfaceView @JvmOverloads constructor(
     private var session: Session? = null
     private var sessionResumed = false
     private var scanning = true
-    private var overlayMode = RenderMode.AR_OVERLAY
+    private var overlayMode = RenderMode.LINES
 
     private val depthPixels = IntArray(PREVIEW_W * PREVIEW_H)
     private val confidencePixels = IntArray(PREVIEW_W * PREVIEW_H)
@@ -153,13 +153,9 @@ class ReconSurfaceView @JvmOverloads constructor(
                 } else {
                     Config.DepthMode.DISABLED
                 }
-                // Anchors hit-test measured depth. Planes are only needed where
-                // there is none; elsewhere they would cost CPU the scan can use.
-                planeFindingMode = if (depthMode == Config.DepthMode.AUTOMATIC) {
-                    Config.PlaneFindingMode.DISABLED
-                } else {
-                    Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                }
+                // The engine finds its own planes in the depth data; markers are
+                // placed on the model. ARCore's plane search would only cost CPU.
+                planeFindingMode = Config.PlaneFindingMode.DISABLED
                 lightEstimationMode = Config.LightEstimationMode.DISABLED
             }
             try {

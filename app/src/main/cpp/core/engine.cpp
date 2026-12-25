@@ -295,6 +295,11 @@ void Engine::workerLoop() {
     }
 }
 
+void Engine::rememberPose(const FrameInput& frame) {
+    lastPose_.qx = frame.qx; lastPose_.qy = frame.qy; lastPose_.qz = frame.qz; lastPose_.qw = frame.qw;
+    lastPose_.tx = frame.tx; lastPose_.ty = frame.ty; lastPose_.tz = frame.tz;
+}
+
 void Engine::performReset(bool freshProfile) {
     keyframes_.clear();
     hash_.clear();
@@ -305,7 +310,7 @@ void Engine::performReset(bool freshProfile) {
     // reset (freshProfile=false) but is re-decided after a user reset, so the
     // next scan may be a macro object instead of a room.
     classicCore_ = classicRequested_.load();
-    fast_.reset(!freshProfile && macroProfile_ ? 0.0125f : 0.025f);
+    fast_.reset();
     fastActive_.store(false);
     if (!classicCore_) {
         if (freshProfile) {
@@ -501,6 +506,14 @@ bool Engine::processFrame(const FrameInput& frame) {
         constexpr float kRelocalisationJumpM = 0.75f;
         const bool teleport = frameJump >= kRelocalisationJumpM;
         if (teleport) {
+            // The fast core first tries to find the old surface again from the
+            // new position; only if that fails is the user asked.
+            if (!classicCore_ && fast_.integratedFrames() > 0) {
+                fast_.noteJump(lastPose_, frame, true);
+                rememberPose(frame);
+                pushDiag("relocalisation=searching");
+                return false;
+            }
             // Do not fuse two world frames or destroy an unsaved volume. Even
             // before the first mesh publication the worker may have fused data.
             if (triangleCount() > 0 || hash_.size() > 0 ||
@@ -519,6 +532,10 @@ bool Engine::processFrame(const FrameInput& frame) {
             hasPrevFrame_ = true;
             stableFrames_ = 0;
         }
+        if (!teleport && !classicCore_ && fast_.integratedFrames() > 0) {
+            fast_.noteJump(lastPose_, frame, false);
+        }
+        rememberPose(frame);
         char line[224];
         std::snprintf(line, sizeof(line),
                       "kf=%d ts=%.3f %s jump=%.2f dt=%.2f pos=%.2f,%.2f,%.2f", kfId, ts,
@@ -528,6 +545,7 @@ bool Engine::processFrame(const FrameInput& frame) {
         pushDiag(line);
         return false;
     }
+    rememberPose(frame);
     if (stableFrames_ < 3) {
         ++stableFrames_;
         return false;
@@ -752,7 +770,8 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
     // pixels to keep integrating; the old 12.5 % gate made meshing start only
     // after the user walked back inside.
     const double prepStart = nowSecondsPrecise();
-    const bool depthUsable = prepareDepthGrid(frame, depth_, 0.04f);
+    const bool depthUsable = classicCore_ ? prepareDepthGrid(frame, depth_, 0.04f)
+                                          : prepareTrustedDepth(frame, depth_);
     const float prepMs = static_cast<float>((nowSecondsPrecise() - prepStart) * 1000.0);
     phase_.store(2);
     // Classify even from frames that are too sparse to fuse: a sunlit street
@@ -776,7 +795,8 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
     // Decide the voxel size once, while the volume is still nearly empty.
     // applyProfile() rebuilds the Tango context, so doing this later would
     // throw away the scan; after the warm-up the choice is final for the run.
-    maybeSelectProfile(depth_);
+    // The fast core chooses its resolution block by block instead.
+    if (classicCore_) maybeSelectProfile(depth_);
     if (classicCore_ && !tangoReady_) return processLegacyDepthFrame(frame);
 
     // One warp serves both jobs: the Kalman blend uses the predicted surface
@@ -958,11 +978,19 @@ bool Engine::fuseFast(const FrameInput& frame, float start, float prepMs, float 
     // predictions and moving surfaces stay out.
     const size_t count = fusedDepth_.size();
     fastDepth_.resize(count);
+    fastTrust_.resize(count);
     for (size_t i = 0; i < count; ++i) {
         const bool measured = fusedAge_[i] == 0 && !motionMask_[i];
         fastDepth_[i] = measured ? fusedDepth_[i] : 0.f;
+        fastTrust_[i] = depth_.confidence[i];
     }
-    if (!fast_.integrate(frame, fastDepth_, fusionK_)) return false;
+    if (!fast_.integrate(frame, fastDepth_, fastTrust_, fusionK_)) {
+        if (fast_.jump() == FastFusion::Jump::Lost) {
+            interruption_.store(Interruption::Relocalized);
+            pushDiag("relocalisation=awaiting_user");
+        }
+        return false;
+    }
     fastActive_.store(true);
     depthSource_.store(1);
     keyframeCount_.store(++nextKeyframeId_);
@@ -976,25 +1004,32 @@ bool Engine::fuseFast(const FrameInput& frame, float start, float prepMs, float 
     }
     if (start - lastDiagSeconds_ >= 0.5f) {
         lastDiagSeconds_ = start;
-        char line[448];
+        char line[640];
+        const MapCorrection fix = fast_.correction();
         std::snprintf(line, sizeof(line),
                       "dense ts=%.3f src=fast dep=%dx%d valid=%.1f%% gate=%.0f%% cthr=%d "
-                      "smooth=%.0f%% support=%.0f%% dup=%d tris=%d blocks=%d full=%d ms=%.0f "
+                      "smooth=%.0f%% guess=%.0f%% dup=%d tris=%d blocks=%d fine=%d full=%d ms=%.0f "
                       "prep=%.1f fuse=%.1f int=%.1f mesh=%.1f pub=%.1f dyn=%d "
-                      "pos=%.2f,%.2f,%.2f lag=%.0f speed=%.2f wskip=%d",
+                      "pos=%.2f,%.2f,%.2f lag=%.0f speed=%.2f wskip=%d planes=%d planar=%.0f%% "
+                      "fit=%.1f>%.1fmm fix=%.3f,%.3f,%.3f,%.2fdeg",
                       static_cast<double>(frame.timestampNs) * 1e-9, frame.depthWidth,
                       frame.depthHeight, 100.0 * static_cast<double>(hrDepthValid_.load()),
                       static_cast<double>(lastConfidenceReject_.load()),
                       lastConfidenceThreshold_.load(), static_cast<double>(lastSmoothShare_),
-                      static_cast<double>(lastSupportedShare_), duplicateDepthSkips_,
-                      fast_.triangleCount(), fast_.blockCount(), fast_.full() ? 1 : 0,
+                      static_cast<double>(lastGuessShare_), duplicateDepthSkips_,
+                      fast_.triangleCount(), fast_.blockCount(), fast_.fineBlocks(), fast_.full() ? 1 : 0,
                       static_cast<double>(processMs_.load()), static_cast<double>(prepMs),
                       static_cast<double>(fuseMs), static_cast<double>(fast_.integrateMs()),
                       static_cast<double>(fast_.meshMs()), static_cast<double>(fast_.publishMs()),
                       dynamicPixels_.load(), static_cast<double>(frame.tx),
                       static_cast<double>(frame.ty), static_cast<double>(frame.tz),
                       static_cast<double>(frame.timestampNs - frame.depthTimestampNs) * 1e-6,
-                      static_cast<double>(lastSpeed_), fuseWarpSkips_);
+                      static_cast<double>(lastSpeed_), fuseWarpSkips_, fast_.planeCount(),
+                      100.0 * static_cast<double>(fast_.planarShare()),
+                      1000.0 * static_cast<double>(fast_.alignBefore()),
+                      1000.0 * static_cast<double>(fast_.alignAfter()),
+                      static_cast<double>(fix.shift.x), static_cast<double>(fix.shift.y),
+                      static_cast<double>(fix.shift.z), static_cast<double>(fix.yaw) * 57.2958);
         pushDiag(line);
         if (start - lastQualitySeconds_ >= 4.f) {
             lastQualitySeconds_ = start;
@@ -1373,13 +1408,6 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
             }
         }
     }
-    if (!classicCore_ && haveSmoothSrc) {
-        const int added = fillSupportedSurface(src, smoothSrc, depth);
-        valid += added;
-        lastSupportedShare_ = valid > 0 ? 100.f * static_cast<float>(added) /
-                                              static_cast<float>(valid)
-                                        : 0.f;
-    }
     // Outdoors a large share of samples are isolated speckles: sunlight and
     // glossy asphalt break the projected pattern and ARCore returns single
     // pixels that the 3x3 median cannot reject because they have no
@@ -1433,61 +1461,88 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
     return valid >= static_cast<int>(static_cast<float>(count) * minValidFraction);
 }
 
-int Engine::fillSupportedSurface(const std::vector<float>& confident,
-                                 const std::vector<float>& smooth, DepthResult& depth) const {
-    // ARCore is only confident on textured pixels, so a plain wall arrives as
-    // scattered islands and used to stay full of holes however long the user
-    // looked at it. The smoothed map does cover it. It is accepted when
-    //  - confident raw samples around the pixel agree with it,
-    //  - it is locally smooth and not steep, because the invented surface that
-    //    joins an object to the wall behind it is a steep ramp,
-    //  - it is close enough for motion stereo to mean something.
-    constexpr int kRadius = 6;
-    constexpr int kMinSupport = 14;
-    constexpr float kMaxRange = 4.0f;
-    const int w = depth.w, h = depth.h;
-    const size_t stride = static_cast<size_t>(w) + 1;
-    std::vector<int> agree(stride * (h + 1), 0), clash(stride * (h + 1), 0);
-    for (int y = 0; y < h; ++y) {
-        int a = 0, c = 0;
-        for (int x = 0; x < w; ++x) {
-            const size_t i = static_cast<size_t>(y) * w + x;
-            if (confident[i] > 0.f && smooth[i] > 0.f) {
-                const bool ok = std::fabs(confident[i] - smooth[i]) <= 0.02f + 0.015f * smooth[i];
-                a += ok;
-                c += !ok;
-            }
-            agree[(y + 1) * stride + x + 1] = agree[y * stride + x + 1] + a;
-            clash[(y + 1) * stride + x + 1] = clash[y * stride + x + 1] + c;
-        }
-    }
-    auto area = [&](const std::vector<int>& t, int x0, int y0, int x1, int y1) {
-        return t[y1 * stride + x1] - t[y0 * stride + x1] - t[y1 * stride + x0] + t[y0 * stride + x0];
-    };
-    int added = 0;
-    for (int y = 2; y < h - 2; ++y) {
-        for (int x = 2; x < w - 2; ++x) {
-            const size_t i = static_cast<size_t>(y) * w + x;
-            const float z = smooth[i];
-            if (depth.depth[i] > 0.f || z <= 0.f || z > kMaxRange) continue;
-            const float l = smooth[i - 2], r = smooth[i + 2];
-            const float u = smooth[i - 2 * w], d = smooth[i + 2 * w];
-            if (l <= 0.f || r <= 0.f || u <= 0.f || d <= 0.f) continue;
-            const float steep = 0.08f * z, bend = 0.012f + 0.008f * z;
-            if (std::fabs(r - l) > steep || std::fabs(d - u) > steep ||
-                std::fabs(l + r - 2.f * z) > bend || std::fabs(u + d - 2.f * z) > bend) {
+bool Engine::prepareTrustedDepth(const FrameInput& frame, DepthResult& depth) {
+    const int w = frame.depthWidth, h = frame.depthHeight;
+    if (w < 8 || h < 8 || frame.depthMm.size() != static_cast<size_t>(w) * h) return false;
+    const size_t count = static_cast<size_t>(w) * h;
+    constexpr float kMaxRange = 6.0f;       // ARCore extrapolates beyond
+    constexpr float kMaxGuess = 4.5f;
+    const bool graded = frame.hasConfidence(), smoothed = frame.hasSmoothDepth();
+    auto metres = [](uint16_t mm) { return static_cast<float>(mm) * 0.001f; };
+
+    std::vector<float> value(count, 0.f), trust(count, 0.f);
+    int measured = 0, sure = 0, agreed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const float raw = metres(frame.depthMm[i]);
+        const float smooth = smoothed ? metres(frame.smoothDepthMm[i]) : 0.f;
+        const int confidence = graded ? frame.confidence[i] : 255;
+        if (raw > 0.f && raw <= kMaxRange) {
+            ++measured;
+            const float gap = std::fabs(smooth - raw);
+            if (confidence >= (raw > 4.f ? 192 : 128)) {
+                ++sure;
+                // The smoothed map is the same surface with less noise, except at
+                // outlines, where it bridges the step and raw is right.
+                const bool same = smooth > 0.f && gap <= std::min(0.06f, std::max(0.03f, 0.02f * raw));
+                agreed += same;
+                value[i] = same ? smooth : raw;
+                trust[i] = 1.f;
                 continue;
             }
-            const int x0 = std::max(0, x - kRadius), x1 = std::min(w, x + kRadius + 1);
-            const int y0 = std::max(0, y - kRadius), y1 = std::min(h, y + kRadius + 1);
-            const int support = area(agree, x0, y0, x1, y1);
-            if (support < kMinSupport || area(clash, x0, y0, x1, y1) * 3 > support) continue;
-            depth.depth[i] = z;
-            depth.confidence[i] = 0.5f;
-            ++added;
+            if (confidence >= 40 && raw < kMaxGuess && smooth > 0.f && gap < 0.03f + 0.04f * raw) {
+                value[i] = 0.5f * (raw + smooth);
+                trust[i] = 0.5f;
+                continue;
+            }
+        }
+        if (smooth > 0.f && smooth < kMaxGuess) {
+            value[i] = smooth;
+            trust[i] = 0.3f;
         }
     }
-    return added;
+
+    // Doubtful samples must look like a surface: the ramps joining an object to
+    // the wall behind it are steep, and flyers disagree with their neighbours.
+    depth.resize(w, h);
+    int valid = 0, guessed = 0;
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const size_t i = static_cast<size_t>(y) * w + x;
+        const float z = value[i];
+        if (z <= 0.f) continue;
+        int near = 0, all = 0;
+        const float reach = trust[i] >= 1.f ? std::min(0.10f, 0.02f + 0.03f * z) : 0.02f + 0.03f * z;
+        for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1); ++yy) {
+            for (int xx = std::max(0, x - 1); xx <= std::min(w - 1, x + 1); ++xx) {
+                const float e = value[static_cast<size_t>(yy) * w + xx];
+                if (e <= 0.f) continue;
+                ++all;
+                near += std::fabs(e - z) <= reach;
+            }
+        }
+        if (near < 3 || near * 2 < all) continue;
+        if (trust[i] < 1.f) {
+            if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) continue;
+            const float l = value[i - 2], r = value[i + 2], u = value[i - 2 * static_cast<size_t>(w)],
+                        d = value[i + 2 * static_cast<size_t>(w)];
+            const float steep = 0.11f * z, bend = 0.015f + 0.012f * z;
+            if ((l > 0.f && r > 0.f && (std::fabs(r - l) > steep || std::fabs(l + r - 2.f * z) > bend)) ||
+                (u > 0.f && d > 0.f && (std::fabs(d - u) > steep || std::fabs(u + d - 2.f * z) > bend))) {
+                continue;
+            }
+            ++guessed;
+        }
+        depth.depth[i] = z;
+        depth.confidence[i] = trust[i];
+        ++valid;
+    }
+    lastConfidenceThreshold_.store(graded ? 128 : 0);
+    lastConfidenceReject_.store(graded && measured
+                                    ? 100.f * static_cast<float>(measured - sure) / static_cast<float>(measured)
+                                    : -1.f);
+    lastSmoothShare_ = sure ? 100.f * static_cast<float>(agreed) / static_cast<float>(sure) : 0.f;
+    lastGuessShare_ = valid ? 100.f * static_cast<float>(guessed) / static_cast<float>(valid) : 0.f;
+    hrDepthValid_.store(static_cast<float>(valid) / static_cast<float>(count));
+    return valid >= static_cast<int>(count / 25);
 }
 
 float Engine::meanLuma(const FrameInput& frame) const {
@@ -1631,22 +1686,18 @@ void Engine::maybeSelectProfile(const DepthResult& depth) {
     // min_depth 0.15 m lets a macro scan keep the closest part of the object.
     if (median > 0.10f && median < 0.85f) {
         macroProfile_ = true;
-        if (classicCore_) {
-            tango_.applyProfile(0.015, 3.0, 0.15);
-            tangoReady_ = tango_.ready();
-        } else {
-            fast_.reset(0.0125f);
-        }
+        tango_.applyProfile(0.015, 3.0, 0.15);
+        tangoReady_ = tango_.ready();
         char line[160];
         std::snprintf(line, sizeof(line),
                       "profile=macro median=%.2f res=%s",
-                      static_cast<double>(median), classicCore_ ? "15mm" : "12.5mm");
+                      static_cast<double>(median), "15mm");
         pushDiag(line);
     } else {
         char line[160];
         std::snprintf(line, sizeof(line),
                       "profile=room median=%.2f res=%s",
-                      static_cast<double>(median), classicCore_ ? "30mm" : "25mm");
+                      static_cast<double>(median), "30mm");
         pushDiag(line);
     }
 }
@@ -1800,7 +1851,8 @@ int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
     for (size_t i = 0; i < count; ++i) {
         const float z = measured.depth[i];
         if (z > 0.f) {
-            const float s = measSigma(z);
+            const bool doubtful = !classicCore_ && measured.confidence[i] < 0.9f;
+            const float s = measSigma(z) * (doubtful ? 2.f : 1.f);
             const float varM = s * s;
             if (predValid_[i] && predMeasured_[i]) {
                 const float pred = predDepth_[i];
@@ -1816,7 +1868,8 @@ int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
                     fusedDepth_[i] = z;
                     fusedVar_[i] = varM;
                     fusedAge_[i] = 0;
-                    if (motionScore_[i] < 3) ++motionScore_[i];
+                    // Doubtful depth jumps around by itself; it is no sign of motion.
+                    if (!doubtful && motionScore_[i] < 3) ++motionScore_[i];
                     continue;
                 }
                 const float gain = varP / (varP + varM);

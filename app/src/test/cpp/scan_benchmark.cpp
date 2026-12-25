@@ -1,7 +1,11 @@
 // Real-time scan benchmark: walks a synthetic furnished room through the whole
 // engine at camera rate and reports how fast and how accurately it fills in.
 // Build for arm64 with tools/native-bench.sh so the production Tango core runs.
-//   scan_benchmark [seconds] [walk speed scale] [classic]
+//   scan_benchmark [seconds] [walk speed scale] [mode]
+// mode: any of "classic", "phone" (error model fitted to a real HONOR REA-NX9
+// log: 8 depth maps/s, two thirds of the pixels unconfident, blotchy errors that
+// span many pixels), "drift" (the reported pose slides away and jumps back) and
+// "near" (close-up of the desk). Combine them with commas.
 #include "core/engine.h"
 #ifndef RECON_NO_FAST_CORE
 #include "mesh/model_bounds.h"
@@ -15,9 +19,12 @@
 #include <cstdlib>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
+
+#include <sys/resource.h>
 
 using namespace std::chrono;
 using recon::Engine;
@@ -105,6 +112,36 @@ Pose poseAt(float s) {
     return p;
 }
 
+// Smooth random field over the image: motion stereo is wrong in blotches, not
+// per pixel, so averaging neighbouring pixels does not remove the error.
+struct Blotches {
+    float a[6], b[6], c[6];
+    Blotches() {
+        for (int k = 0; k < 6; ++k) {
+            const float length = 14.f + 40.f * rnd(), angle = 6.2832f * rnd();
+            a[k] = 6.2832f / length * std::cos(angle);
+            b[k] = 6.2832f / length * std::sin(angle);
+            c[k] = 6.2832f * rnd();
+        }
+    }
+    float at(int u, int v) const {
+        float s = 0.f;
+        for (int k = 0; k < 6; ++k) s += std::sin(a[k] * u + b[k] * v + c[k]);
+        return s * 0.577f;   // unit variance
+    }
+};
+
+// What the tracker reports minus the truth, in world coordinates (yaw, shift).
+struct Drift { float yaw = 0.f; Vec3 shift{0.f, 0.f, 0.f}; };
+Drift driftAt(float s, float total) {
+    Drift d;
+    const float cut = total * 0.75f;            // loop closure snaps most of it back
+    const float k = s < cut ? s / cut : 0.25f;
+    d.yaw = 0.035f * k;
+    d.shift = Vec3(0.07f * k, 0.02f * k, -0.06f * k);
+    return d;
+}
+
 using Cell = std::tuple<int, int, int>;
 Cell cellOf(float x, float y, float z) {
     return {static_cast<int>(std::floor(x * 10)), static_cast<int>(std::floor(y * 10)),
@@ -116,20 +153,38 @@ Cell cellOf(float x, float y, float z) {
 int main(int argc, char** argv) {
     const float seconds = argc > 1 ? std::strtof(argv[1], nullptr) : 12.f;
     const float speed = argc > 2 ? std::strtof(argv[2], nullptr) : 1.f;
+    const std::string mode = argc > 3 ? argv[3] : "";
+    const bool phone = mode.find("phone") != std::string::npos;
+    const bool drifting = mode.find("drift") != std::string::npos;
+    const bool near = mode.find("near") != std::string::npos;
+    const bool classic = mode.find("classic") != std::string::npos;
+    const int repeat = phone ? 4 : 2;           // camera frames per depth map
+    const float depthRate = 30.f / static_cast<float>(repeat);
     const int frames = static_cast<int>(seconds * 30.f);
+    auto poseAt = [near](float s) {
+        if (!near) return ::poseAt(s);
+        Pose p;                                  // half a metre from the desk edge
+        p.t = Vec3(0.15f + 0.25f * std::sin(s * 0.5f), 1.05f + 0.05f * std::sin(s * 0.8f), 0.95f);
+        const float yaw = 3.14159f + 0.25f * std::sin(s * 0.4f), pitch = -0.45f;
+        const float cy = std::cos(yaw / 2), sy = std::sin(yaw / 2);
+        const float cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+        p.q[0] = cy * sp; p.q[1] = sy * cp; p.q[2] = -sy * sp; p.q[3] = cy * cp;
+        return p;
+    };
 
     // Depth is precomputed so ray casting never steals time from the engine.
-    std::vector<Depth> depth(frames / 2 + 1);
+    std::vector<Depth> depth(frames / repeat + 1);
     std::set<Cell> visible;
     std::mutex visibleMutex;
     auto simulate = [&](size_t i) {
         std::set<Cell> seen;
         rng = 12345u + static_cast<uint32_t>(i) * 7919u;
-        const Pose p = poseAt(static_cast<float>(i) / 15.f * speed);
+        const Pose p = poseAt(static_cast<float>(i) / depthRate * speed);
         const recon::Mat3 r = recon::matFromQuat(p.q[0], p.q[1], p.q[2], p.q[3]);
         Depth& d = depth[i];
         d.raw.resize(kW * kH); d.smooth.resize(kW * kH); d.conf.resize(kW * kH);
-        std::vector<float> z(kW * kH);
+        std::vector<float> z(kW * kH), error(kW * kH, 0.f);
+        const Blotches good, bad, where;
         for (int v = 0; v < kH; ++v) for (int u = 0; u < kW; ++u) {
             const Vec3 ray = recon::rotate(r, Vec3((u - kCx) / kF, -(v - kCy) / kF, -1.f));
             const float t = cast(p.t, ray);
@@ -140,6 +195,14 @@ int main(int argc, char** argv) {
             const float sigma = 0.006f + 0.004f * t * t;
             d.raw[k] = static_cast<uint16_t>(std::max(0.f, t + gauss() * sigma) * 1000.f);
             d.conf[k] = texture(hit) > -0.05f ? 220 : 60;
+            if (phone) {
+                const bool sure = texture(hit) + 0.5f * where.at(u, v) > 0.55f;
+                d.conf[k] = sure ? 200 : 60;
+                error[k] = t * (0.012f * good.at(u, v) + (sure ? 0.f : 0.022f * bad.at(u, v)));
+                const float noise = gauss() * (sure ? 0.004f : 0.015f) * t;
+                d.raw[k] = static_cast<uint16_t>(std::max(0.f, t + error[k] + noise) * 1000.f);
+                if (!sure && rnd() < 0.3f) d.raw[k] = 0;
+            }
         }
         // Smoothed depth: dense, low noise, but it blends across depth steps.
         const float wave = 0.004f * std::sin(static_cast<float>(i) * 0.7f);
@@ -148,7 +211,7 @@ int main(int argc, char** argv) {
             for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
                 const int x = u + dx, y = v + dy;
                 if (x < 0 || y < 0 || x >= kW || y >= kH) continue;
-                sum += z[y * kW + x]; ++n;
+                sum += z[y * kW + x] + error[y * kW + x]; ++n;
             }
             d.smooth[v * kW + u] = static_cast<uint16_t>((sum / n + wave) * 1000.f);
         }
@@ -166,7 +229,7 @@ int main(int argc, char** argv) {
 
     Engine engine;
 #ifndef RECON_NO_FAST_CORE
-    engine.setClassicCore(argc > 3);
+    engine.setClassicCore(classic);
 #endif
     engine.setScanning(true);
     recon::FrameInput proto;
@@ -198,6 +261,14 @@ int main(int argc, char** argv) {
         return 100.0 * static_cast<double>(hit) / static_cast<double>(visible.size());
     };
 
+    // Processor time does not depend on what else the machine is doing.
+    auto cpu = [] {
+        rusage u{};
+        getrusage(RUSAGE_SELF, &u);
+        return 1e3 * static_cast<double>(u.ru_utime.tv_sec + u.ru_stime.tv_sec) +
+               1e-3 * static_cast<double>(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+    };
+    const double cpuStart = cpu();
     const auto start = steady_clock::now();
     std::string lastDense, quality;
     auto drain = [&] {
@@ -216,13 +287,22 @@ int main(int argc, char** argv) {
     for (int i = 0; i < frames; ++i) {
         std::this_thread::sleep_until(start + microseconds(33333LL * i));
         recon::FrameInput f = proto;
-        // The depth map belongs to the even frame, as ARCore repeats each one.
-        const Pose p = poseAt(static_cast<float>(i / 2) / 15.f * speed);
+        // One depth map per `repeat` camera frames, posed at its first frame.
+        const float when = static_cast<float>(i / repeat) / depthRate;
+        Pose p = poseAt(when * speed);
+        if (drifting) {
+            const Drift e = driftAt(when, seconds);
+            const float c = std::cos(e.yaw / 2), h = std::sin(e.yaw / 2);
+            const float x = p.q[0], y = p.q[1], z = p.q[2], w = p.q[3];
+            p.q[0] = c * x + h * z; p.q[1] = c * y + h * w;
+            p.q[2] = c * z - h * x; p.q[3] = c * w - h * y;
+            p.t = recon::rotate(recon::matFromQuat(0.f, h, 0.f, c), p.t) + e.shift;
+        }
         f.qx = p.q[0]; f.qy = p.q[1]; f.qz = p.q[2]; f.qw = p.q[3];
         f.tx = p.t.x; f.ty = p.t.y; f.tz = p.t.z;
         f.timestampNs = 1000000000LL + i * 33333333LL;
-        f.depthTimestampNs = 1000000000LL + (i / 2) * 2 * 33333333LL;
-        const Depth& d = depth[i / 2];
+        f.depthTimestampNs = 1000000000LL + (i / repeat) * repeat * 33333333LL;
+        const Depth& d = depth[i / repeat];
         f.depthMm = d.raw; f.smoothDepthMm = d.smooth; f.confidence = d.conf;
         f.depthWidth = f.smoothWidth = f.confidenceWidth = kW;
         f.depthHeight = f.smoothHeight = f.confidenceHeight = kH;
@@ -233,7 +313,10 @@ int main(int argc, char** argv) {
                         engine.processMs(), engine.triangleCount());
         }
     }
+    const double cpuUsed = cpu() - cpuStart;
     drain();
+    std::printf("cpu=%.0f ms per second of scanning, %.0f ms per depth map\n", cpuUsed / seconds,
+                cpuUsed / std::max(1, engine.keyframeCount()));
     std::printf("%s\n%s\n", lastDense.c_str(), quality.c_str());
     const auto mesh = engine.mesh();
     std::vector<float> err;
@@ -244,10 +327,42 @@ int main(int argc, char** argv) {
         for (float e : err) bad += e > 0.06f;
         std::printf("RESULT fused=%d/%d coverage=%.1f%% err_med=%.1fmm err_p95=%.1fmm "
                     "floating=%.2f%% tris=%zu\n",
-                    engine.keyframeCount(), frames / 2, coverage(), err[err.size() / 2] * 1000.f,
+                    engine.keyframeCount(), frames / repeat, coverage(), err[err.size() / 2] * 1000.f,
                     err[err.size() * 95 / 100] * 1000.f, 100.0 * bad / err.size(),
                     mesh->indices.size() / 3);
     }
+    // Waviness: angle between triangles and the flat surface they lie on, for
+    // the floor, the ceiling and the walls away from furniture.
+    double bend = 0.0, flat = 0.0, nearEdge = 0.0, farEdge = 0.0;
+    size_t nearCount = 0, farCount = 0;
+    for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
+        Vec3 q[3];
+        for (int k = 0; k < 3; ++k) {
+            const auto& v = mesh->vertices[mesh->indices[i + k]];
+            q[k] = Vec3(v.px, v.py, v.pz);
+        }
+        const Vec3 n = recon::cross(q[1] - q[0], q[2] - q[0]);
+        const float area = n.length();
+        const float edge = ((q[1] - q[0]).length() + (q[2] - q[1]).length() + (q[0] - q[2]).length()) / 3.f;
+        const Vec3 mid = (q[0] + q[1] + q[2]) * (1.f / 3.f);
+        const bool desk = boxDistance(kFurniture[1], mid) < 0.03f || boxDistance(kFurniture[2], mid) < 0.03f;
+        (desk ? nearEdge : farEdge) += edge;
+        ++(desk ? nearCount : farCount);
+        if (area < 1e-9f) continue;
+        float clear = 1.f;
+        for (const Box& b : kFurniture) clear = std::min(clear, boxDistance(b, mid));
+        if (clear < 0.15f) continue;
+        const float wall[3] = {std::min(mid.x + 2.5f, 2.5f - mid.x), std::min(mid.y, 2.6f - mid.y),
+                               std::min(mid.z + 2.f, 2.f - mid.z)};
+        const float normal[3] = {n.x, n.y, n.z};
+        for (int k = 0; k < 3; ++k) {
+            if (wall[k] > 0.10f || wall[(k + 1) % 3] < 0.2f || wall[(k + 2) % 3] < 0.2f) continue;
+            bend += area * std::acos(std::min(1.f, std::fabs(normal[k]) / area)) * 57.2958;
+            flat += area;
+        }
+    }
+    std::printf("waviness=%.1f deg  edge desk=%.1fcm rest=%.1fcm\n", flat > 0.0 ? bend / flat : -1.0,
+                nearCount ? 100.0 * nearEdge / nearCount : 0.0, farCount ? 100.0 * farEdge / farCount : 0.0);
 #ifndef RECON_NO_FAST_CORE
     recon::ModelBounds size;
     if (recon::measureModel(*mesh, size)) {

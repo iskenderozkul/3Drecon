@@ -9,12 +9,9 @@ import com.example.recon.NativeRecon
 import com.example.recon.ReconAnchor
 import com.example.recon.RenderMode
 import com.example.recon.TrackingIssue
-import com.google.ar.core.Anchor
 import com.google.ar.core.Camera
 import com.google.ar.core.Coordinates2d
-import com.google.ar.core.DepthPoint
 import com.google.ar.core.Frame
-import com.google.ar.core.Plane
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingFailureReason
@@ -65,7 +62,7 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     @Volatile private var classicCore = false
 
     @Volatile private var scanning = true
-    @Volatile private var renderMode = RenderMode.AR_OVERLAY
+    @Volatile private var renderMode = RenderMode.LINES
     @Volatile var displayRotation: Int = 0
 
     // Depth under the screen centre, in metres; 0 while unknown. ARCore hit
@@ -100,11 +97,9 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     private val depthInfo = FloatArray(10)
     private var depthTransformKey: Long = 0L
 
-    private class AnchorEntry(val id: Long, val anchor: Anchor, val label: String)
-
-    private val anchors = ArrayList<AnchorEntry>()
     @Volatile private var anchorSnapshot: List<ReconAnchor> = emptyList()
     private val anchorAddRequest = AtomicBoolean(false)
+    private val anchorsCleared = AtomicBoolean(false)
     private val anchorRemoveQueue = ConcurrentLinkedQueue<Long>()
     private var anchorSeq = 0L
 
@@ -138,6 +133,7 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
 
     fun setClassicCore(value: Boolean) {
         classicCore = value
+        anchorsCleared.set(true)
         val handle = nativeHandle
         if (handle != 0L) NativeRecon.setClassicCore(handle, value)
     }
@@ -150,6 +146,8 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
 
     fun resetReconstruction() {
         submittedDepthNs = 0L
+        // The new model has its own coordinates.
+        anchorsCleared.set(true)
         val handle = nativeHandle
         if (handle != 0L) NativeRecon.reset(handle)
     }
@@ -220,7 +218,8 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
             tracking = true
             val aspect = viewportWidth.toFloat() / viewportHeight
             simulated.next(handle, scanning && !viewerActive, aspect, viewMatrix, projectionMatrix)
-            if (viewerActive) drawModel(handle) else render(handle, 0, FloatArray(0))
+            if (!viewerActive) processAnchorRequests(handle)
+            if (viewerActive) drawModel(handle) else render(handle, 0, anchorPositions())
             return
         }
         val activeSession = session
@@ -252,10 +251,10 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         trackingIssue = issueOf(camera)
         updateSpeed(camera, frame.timestamp)
         if (tracking) {
-            processAnchorRequests(activeSession, camera, frame)
+            camera.getViewMatrix(viewMatrix, 0)
+            processAnchorRequests(handle)
             if (scanning && !viewerActive) submitCameraFrame(frame, camera, handle)
         }
-        updateAnchorSnapshot()
         // ARCore keeps running behind the viewer, so returning to the scan does
         // not start with a lost position.
         if (viewerActive) drawModel(handle) else draw(frame, camera, handle)
@@ -513,26 +512,19 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         // The scan ends at 6 m; a tight range keeps the 16-bit depth buffer exact.
         camera.getProjectionMatrix(projectionMatrix, 0, 0.1f, 40f)
 
-        val anchorPositions = FloatArray(anchorSnapshot.size * 3)
-        anchorSnapshot.forEachIndexed { index, anchor ->
-            anchorPositions[index * 3] = anchor.x
-            anchorPositions[index * 3 + 1] = anchor.y
-            anchorPositions[index * 3 + 2] = anchor.z
-        }
-
-        render(handle, if (textureReady) cameraTextureId else 0, anchorPositions)
+        render(handle, if (textureReady) cameraTextureId else 0, anchorPositions())
     }
 
     private fun drawModel(handle: Long) {
         orbit.matrices(viewportWidth.toFloat() / viewportHeight, viewMatrix, projectionMatrix)
-        render(handle, 0, FloatArray(0), VIEWER_MODE)
+        render(handle, 0, anchorPositions(), renderMode.viewerId)
     }
 
     private fun render(
         handle: Long,
         texture: Int,
         anchorPositions: FloatArray,
-        mode: Int = renderMode.nativeId
+        mode: Int = renderMode.overlayId
     ) {
         NativeRecon.render(
             handle, texture, viewMatrix, projectionMatrix, backgroundUv,
@@ -540,83 +532,35 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         )
     }
 
-    private fun processAnchorRequests(session: Session, camera: Camera, frame: Frame) {
-        var changed = false
-
+    /**
+     * Markers belong to the model, not to the tracker: when the map is corrected
+     * they stay on the surface they were put on.
+     */
+    private fun processAnchorRequests(handle: Long) {
+        if (anchorsCleared.getAndSet(false)) anchorSnapshot = emptyList()
         if (anchorAddRequest.getAndSet(false)) {
-            // Place the anchor on a real surface (RoomAR's approach): hit-test
-            // the screen centre and prefer plane hits, because an anchor on the
-            // camera pose sits inside the phone and is invisible at any depth.
-            val anchor = placeSurfaceAnchor(session, camera, frame)
-            if (anchor != null) {
+            val measured = centerDepthM.takeIf { it in 0.25f..6f } ?: 0f
+            val at = FloatArray(3)
+            if (NativeRecon.pickCenter(handle, viewMatrix, measured, at)) {
                 anchorSeq++
-                anchors.add(AnchorEntry(anchorSeq, anchor, "İşaret $anchorSeq"))
-                changed = true
+                anchorSnapshot = anchorSnapshot + ReconAnchor(anchorSeq, "İşaret $anchorSeq", at[0], at[1], at[2])
             } else {
                 onAnchorFailure?.invoke(
-                    "Nişangahın altında ölçülmüş yüzey yok. Masaya ya da duvara doğrultup tekrar dene."
+                    "Ekranın ortasında ölçülmüş yüzey yok. Masaya ya da duvara doğrultup tekrar dene."
                 )
             }
         }
-
         while (true) {
             val id = anchorRemoveQueue.poll() ?: break
-            val iterator = anchors.iterator()
-            while (iterator.hasNext()) {
-                val entry = iterator.next()
-                if (entry.id == id) {
-                    entry.anchor.detach()
-                    iterator.remove()
-                    changed = true
-                }
-            }
+            anchorSnapshot = anchorSnapshot.filterNot { it.id == id }
         }
-
-        if (changed) updateAnchorSnapshot()
     }
 
-    private fun placeSurfaceAnchor(session: Session, camera: Camera, frame: Frame): Anchor? {
-        val centreX = viewportWidth / 2f
-        val centreY = viewportHeight / 2f
-        val hits = runCatching { frame.hitTest(centreX, centreY) }.getOrDefault(emptyList())
-        val planeHit = hits.firstOrNull {
-            it.trackable is Plane && it.trackable.trackingState == TrackingState.TRACKING
-        }
-        val depthHit = hits.firstOrNull { it.trackable is DepthPoint }
-        // A feature-point hit has no metric depth, and a guessed distance puts
-        // the marker in mid-air inside a wall. Only measured surfaces qualify.
-        val hit = planeHit ?: depthHit
-        if (hit != null) {
-            runCatching { hit.createAnchor() }.getOrNull()?.let { return it }
-        }
-        // No plane or depth point under the crosshair yet: use the sensor depth
-        // measured under it, and refuse the anchor when even that is unknown.
-        val measured = centerDepthM
-        if (measured < 0.25f || measured > 7.5f) return null
-        return runCatching {
-            session.createAnchor(
-                camera.pose.compose(Pose.makeTranslation(0f, 0f, -measured))
-            )
-        }.getOrNull()
-    }
-
-    private fun updateAnchorSnapshot() {
-        var removed = false
-        val iterator = anchors.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.anchor.trackingState == TrackingState.STOPPED) {
-                iterator.remove()
-                removed = true
-            }
-        }
-
-        val snapshot = anchors.map { entry ->
-            val t = entry.anchor.pose.translation
-            ReconAnchor(entry.id, entry.label, t[0], t[1], t[2])
-        }
-        if (removed || snapshot.size != anchorSnapshot.size || snapshot != anchorSnapshot) {
-            anchorSnapshot = snapshot
+    private fun anchorPositions(): FloatArray {
+        val list = anchorSnapshot
+        return FloatArray(list.size * 3) { i ->
+            val a = list[i / 3]
+            when (i % 3) { 0 -> a.x; 1 -> a.y; else -> a.z }
         }
     }
 
@@ -624,8 +568,6 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
 
     companion object {
         private const val TAG = "ReconGL"
-        // Opaque model view in gl/renderer.cpp.
-        private const val VIEWER_MODE = 4
 
         private fun createExternalTexture(): Int {
             val ids = IntArray(1)

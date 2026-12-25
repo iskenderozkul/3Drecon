@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -70,7 +71,13 @@ fun ReconScreen(scanLog: ScanLog, simulatedSource: ReconGlRenderer.FrameSource? 
 
     var metrics by remember { mutableStateOf(ReconMetrics(scanning = true)) }
     var anchors by remember { mutableStateOf<List<ReconAnchor>>(emptyList()) }
-    var renderMode by remember { mutableStateOf(RenderMode.AR_OVERLAY) }
+    val settings = remember(context) { context.getSharedPreferences("scanner", Context.MODE_PRIVATE) }
+    var renderMode by remember {
+        val saved = settings.getString("render_mode", null)
+        val mode = RenderMode.entries.firstOrNull { it.name == saved } ?: RenderMode.LINES
+        surfaceView.setRenderMode(mode)
+        mutableStateOf(mode)
+    }
     var showExportSheet by remember { mutableStateOf(false) }
     var showAnchorSheet by remember { mutableStateOf(false) }
     var showDetails by remember { mutableStateOf(false) }
@@ -248,6 +255,7 @@ fun ReconScreen(scanLog: ScanLog, simulatedSource: ReconGlRenderer.FrameSource? 
                 onSelectRenderMode = { mode ->
                     renderMode = mode
                     surfaceView.setRenderMode(mode)
+                    settings.edit().putString("render_mode", mode.name).apply()
                 },
                 classicCore = classicCore,
                 onSelectClassicCore = { value ->

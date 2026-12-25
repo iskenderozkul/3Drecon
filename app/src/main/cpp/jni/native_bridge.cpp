@@ -3,6 +3,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -23,6 +24,9 @@ using recon::GLRenderer;
 struct NativeContext {
     std::unique_ptr<Engine> engine;
     GLRenderer renderer;
+    // Correction used for drawing, eased towards the engine's one so the model
+    // glides into place instead of twitching with every depth map. GL thread.
+    recon::MapCorrection shown;
 };
 
 inline NativeContext* ctx(jlong handle) {
@@ -239,6 +243,77 @@ void nativeSubmitFrame(JNIEnv* env, jobject, jlong handle,
     c->engine->submitFrame(std::move(frame));
 }
 
+void easeCorrection(NativeContext& c) {
+    const recon::MapCorrection goal = c.engine->mapCorrection();
+    recon::MapCorrection& s = c.shown;
+    const recon::Vec3 gap = goal.shift - s.shift;
+    const float turn = goal.yaw - s.yaw;
+    // After a reset or a recognised jump there is nothing to glide from.
+    const float k = gap.length() > 0.15f || std::fabs(turn) > 0.1f ? 1.f : 0.15f;
+    s.shift += gap * k;
+    s.yaw += turn * k;
+}
+
+// Map coordinates -> eye: view * inverse(correction), column-major.
+recon::Mat4 mapView(const float* view, const recon::MapCorrection& c) {
+    const recon::Mat3 back = c.rotation().transposed();
+    const recon::Vec3 shift = back * c.shift;
+    recon::Mat4 inverse, v;
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) inverse.m[col * 4 + row] = back.at(row, col);
+    }
+    inverse.m[12] = -shift.x;
+    inverse.m[13] = -shift.y;
+    inverse.m[14] = -shift.z;
+    std::memcpy(v.m, view, sizeof(v.m));
+    return v * inverse;
+}
+
+// Where the middle of the picture meets the model, in map coordinates. Without a
+// model there, `fallback` metres along the view (0 = give up).
+jboolean nativePickCenter(JNIEnv* env, jobject, jlong handle, jfloatArray viewArr, jfloat fallback,
+                          jfloatArray outArr) {
+    auto* c = ctx(handle);
+    if (!c || !viewArr || !outArr || env->GetArrayLength(viewArr) < 16 || env->GetArrayLength(outArr) < 3) {
+        return JNI_FALSE;
+    }
+    float view[16];
+    env->GetFloatArrayRegion(viewArr, 0, 16, view);
+    const recon::Mat4 m = mapView(view, c->engine->mapCorrection());
+    using recon::Vec3;
+    const Vec3 right(m.m[0], m.m[4], m.m[8]), up(m.m[1], m.m[5], m.m[9]), back(m.m[2], m.m[6], m.m[10]);
+    const Vec3 eye = -(right * m.m[12] + up * m.m[13] + back * m.m[14]);
+    const Vec3 dir = -back;
+    float best = 1e9f;
+    if (const auto mesh = c->engine->mesh()) {
+        for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
+            const auto &a = mesh->vertices[mesh->indices[i]], &b = mesh->vertices[mesh->indices[i + 1]],
+                       &d = mesh->vertices[mesh->indices[i + 2]];
+            const Vec3 o(a.px, a.py, a.pz);
+            const Vec3 e1 = Vec3(b.px, b.py, b.pz) - o, e2 = Vec3(d.px, d.py, d.pz) - o;
+            const Vec3 p = recon::cross(dir, e2);
+            const float det = e1.dot(p);
+            if (std::fabs(det) < 1e-9f) continue;
+            const Vec3 s = eye - o;
+            const float u = s.dot(p) / det;
+            if (u < 0.f || u > 1.f) continue;
+            const Vec3 q = recon::cross(s, e1);
+            const float v = dir.dot(q) / det;
+            if (v < 0.f || u + v > 1.f) continue;
+            const float t = e2.dot(q) / det;
+            if (t > 0.1f && t < best) best = t;
+        }
+    }
+    if (best > 8.f) {
+        if (fallback <= 0.f) return JNI_FALSE;
+        best = fallback;
+    }
+    const Vec3 hit = eye + dir * best;
+    const jfloat out[3] = {hit.x, hit.y, hit.z};
+    env->SetFloatArrayRegion(outArr, 0, 3, out);
+    return JNI_TRUE;
+}
+
 jboolean nativeRender(JNIEnv* env, jobject, jlong handle, jint cameraTexture,
                       jfloatArray viewArr, jfloatArray projArr, jfloatArray bgUvArr,
                       jint width, jint height, jint mode, jfloatArray anchorArr) {
@@ -256,12 +331,15 @@ jboolean nativeRender(JNIEnv* env, jobject, jlong handle, jint cameraTexture,
     }
 
     if (view && proj && bgUv) {
-        const bool viewer = mode == 4;
+        const bool viewer = mode == 4 || mode == 6;
+        easeCorrection(*c);
+        // The viewer's own camera already works in map coordinates.
+        const recon::Mat4 placed = mapView(view, viewer ? recon::MapCorrection() : c->shown);
         // The viewer shows a stopped scan too; only the AR overlay is hidden
         // after an interruption, because it no longer lines up with the room.
         const bool showMesh =
             viewer || c->engine->interruption() == Engine::Interruption::None;
-        c->renderer.render(view, proj, cameraTexture, bgUv, width, height, mode,
+        c->renderer.render(placed.m, proj, cameraTexture, bgUv, width, height, mode,
                            anchors, anchorCount, showMesh ? c->engine->mesh() : nullptr,
                            showMesh && !viewer ? c->engine->dynamicMesh() : nullptr,
                            viewer && c->engine->fastCoreActive());
@@ -387,6 +465,7 @@ JNINativeMethod kMethods[] = {
     {"submitFrame", "(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;IIIIJFFFFFFFFFFFZLjava/nio/ByteBuffer;IIIJZLjava/nio/ByteBuffer;IIII[FLjava/nio/ByteBuffer;III)V",
      reinterpret_cast<void*>(nativeSubmitFrame)},
     {"render", "(JI[F[F[FIII[F)Z", reinterpret_cast<void*>(nativeRender)},
+    {"pickCenter", "(J[FF[F)Z", reinterpret_cast<void*>(nativePickCenter)},
     {"getStats", "(J[F[I)V", reinterpret_cast<void*>(nativeGetStats)},
     {"setClassicCore", "(JZ)V", reinterpret_cast<void*>(nativeSetClassicCore)},
     {"modelBounds", "(J[F)Z", reinterpret_cast<void*>(nativeModelBounds)},

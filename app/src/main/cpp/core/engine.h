@@ -60,6 +60,10 @@ public:
     Interruption interruption() const { return interruption_.load(); }
 
     std::shared_ptr<const MeshData> mesh() const;
+    // Tracker -> map transform found by registering depth against the model.
+    MapCorrection mapCorrection() const {
+        return fastActive_.load() ? fast_.correction() : MapCorrection();
+    }
     // Moving surfaces (people, animals, vehicles) are kept out of the static
     // volume and published as their own short-lived mesh, so they are visible
     // without smearing the room around them.
@@ -106,6 +110,7 @@ private:
     // false keeps the active volumetric profile (automatic relocalisation
     // reset), so a macro scan does not silently fall back to 3 cm voxels.
     void performReset(bool freshProfile = true);
+    void rememberPose(const FrameInput& frame);
     // Packs the depth grid as a keyframe: depth-resolution pose, depth-grid
     // intrinsics and colour sampled through the measured CPU-image affine.
     void buildDepthKeyframe(const FrameInput& frame, Keyframe& kf) const;
@@ -125,10 +130,10 @@ private:
     // default 3 cm grid turns it into a blob. The switch happens before real
     // geometry exists (applyProfile rebuilds the core), so nothing is lost.
     void maybeSelectProfile(const DepthResult& depth);
-    // Adds smoothed-depth samples on plain surfaces where raw depth has no
-    // confident sample but confident neighbours vouch for the surface.
-    int fillSupportedSurface(const std::vector<float>& confident,
-                             const std::vector<float>& smooth, DepthResult& depth) const;
+    // Fast core: keeps every plausible sample and says how far to trust it
+    // (depth.confidence 1 = confident, below = doubtful) instead of dropping
+    // the doubtful two thirds, which is what left walls full of holes.
+    bool prepareTrustedDepth(const FrameInput& frame, DepthResult& depth);
     bool fuseFast(const FrameInput& frame, float startSeconds, float prepMs, float fuseMs);
     // Per-pixel temporal fusion. The previous fused surface is warped into the
     // current camera and blended with the measurement through a Kalman step:
@@ -173,10 +178,12 @@ private:
     // Production depth path.
     FastFusion fast_;
     std::vector<float> fastDepth_;
+    std::vector<float> fastTrust_;
+    FrameInput lastPose_;   // pose fields only
     bool classicCore_ = false;
     std::atomic<bool> classicRequested_{false};
     std::atomic<bool> fastActive_{false};
-    float lastSupportedShare_ = 0.f;
+    float lastGuessShare_ = 0.f;
     // Optional "classic" depth path: Tango 3DR's TSDF + marching cubes.
     // The members above are the fallback (or the MVS path) and stay compiled so
     // a device where the library cannot load still reconstructs something.

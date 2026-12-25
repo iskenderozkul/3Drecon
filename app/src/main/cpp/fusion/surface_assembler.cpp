@@ -43,6 +43,8 @@ uint32_t findRoot(std::vector<uint32_t>& parent, uint32_t i) {
     return i;
 }
 
+// While the mesh is assembled the colour bytes carry the observation count (a),
+// the block resolution (r) and whether the vertex sits on a block face (g).
 void weld(const std::vector<std::shared_ptr<const SurfacePatch>>& patches, MeshData& mesh) {
     size_t vertices = 0, indices = 0, borders = 0;
     for (const auto& p : patches) {
@@ -59,68 +61,82 @@ void weld(const std::vector<std::shared_ptr<const SurfacePatch>>& patches, MeshD
     for (const auto& p : patches) {
         if (!p || p->indices.empty()) continue;
         remap.assign(p->vertices.size(), kUnset);
-        auto append = [&](size_t local) {
+        auto append = [&](size_t local, uint8_t border) {
             const SurfacePatch::Vertex& v = p->vertices[local];
-            mesh.vertices.push_back({v.x, v.y, v.z, 0.f, 0.f, 0.f, v.r, v.g, v.b, 255});
+            mesh.vertices.push_back({v.x, v.y, v.z, 0.f, 0.f, 0.f, p->level, border, 0, v.weight});
         };
         for (const auto& [local, key] : p->border) {
             const uint32_t next = static_cast<uint32_t>(mesh.vertices.size());
             remap[local] = edges.findOrInsert(key, next);
-            if (remap[local] == next) append(local);
+            if (remap[local] == next) append(local, 1);
         }
         for (size_t i = 0; i < remap.size(); ++i) {
             if (remap[i] != kUnset) continue;
             remap[i] = static_cast<uint32_t>(mesh.vertices.size());
-            append(i);
+            append(i, 0);
         }
         for (const uint16_t i : p->indices) mesh.indices.push_back(remap[i]);
     }
 }
 
-// A patch of surface with no connection to anything and only a few voxels
-// across is sensor debris hanging in the air, not an object.
-void dropDebris(MeshData& mesh, float voxelSize) {
+// Loose pieces are judged by size and by how often they were really observed: a
+// blob from a few bad depth maps goes, a mug that was looked at stays.
+void dropDebris(MeshData& mesh) {
     const size_t count = mesh.vertices.size();
     std::vector<uint32_t> parent(count);
     for (uint32_t i = 0; i < count; ++i) parent[i] = i;
+    auto join = [&](uint32_t a, uint32_t b) { parent[findRoot(parent, b)] = findRoot(parent, a); };
     for (size_t i = 0; i < mesh.indices.size(); i += 3) {
-        const uint32_t a = findRoot(parent, mesh.indices[i]);
-        const uint32_t b = findRoot(parent, mesh.indices[i + 1]);
-        parent[b] = a;
-        const uint32_t c = findRoot(parent, mesh.indices[i + 2]);
-        parent[c] = a;
+        join(mesh.indices[i], mesh.indices[i + 1]);
+        join(mesh.indices[i], mesh.indices[i + 2]);
     }
-    std::vector<uint32_t> faces(count, 0);
-    for (size_t i = 0; i < mesh.indices.size(); i += 3) ++faces[findRoot(parent, mesh.indices[i])];
-
-    constexpr uint32_t kMinFaces = 60;
-    const float minExtent = 6.f * voxelSize;
-    struct Bounds { float lo[3], hi[3]; };
+    // Blocks of different resolution meet without sharing vertices; border
+    // vertices in the same 4 cm cell belong together.
+    {
+        size_t borders = 0;
+        for (const MeshVertex& v : mesh.vertices) borders += v.g;
+        EdgeMap cells(borders + 1);
+        for (uint32_t i = 0; i < count; ++i) {
+            const MeshVertex& v = mesh.vertices[i];
+            if (!v.g) continue;
+            auto cell = [](float c) {
+                return static_cast<uint64_t>(static_cast<int64_t>(std::floor(c * 25.f)) & 0x1FFFFF);
+            };
+            const uint64_t key = cell(v.px) << 42 | cell(v.py) << 21 | cell(v.pz);
+            join(cells.findOrInsert(key, i), i);
+        }
+    }
+    struct Piece { float lo[3], hi[3]; double weight; uint32_t vertices; bool drop; };
     std::vector<uint32_t> slot(count, ~0u);
-    std::vector<Bounds> small;
+    std::vector<Piece> pieces;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t root = findRoot(parent, i);
-        if (faces[root] >= kMinFaces) continue;
-        const float p[3] = {mesh.vertices[i].px, mesh.vertices[i].py, mesh.vertices[i].pz};
+        const MeshVertex& v = mesh.vertices[i];
+        const float p[3] = {v.px, v.py, v.pz};
         if (slot[root] == ~0u) {
-            slot[root] = static_cast<uint32_t>(small.size());
-            small.push_back({{p[0], p[1], p[2]}, {p[0], p[1], p[2]}});
+            slot[root] = static_cast<uint32_t>(pieces.size());
+            pieces.push_back({{p[0], p[1], p[2]}, {p[0], p[1], p[2]}, 0.0, 0, false});
         }
-        Bounds& b = small[slot[root]];
+        Piece& piece = pieces[slot[root]];
         for (int k = 0; k < 3; ++k) {
-            b.lo[k] = std::min(b.lo[k], p[k]);
-            b.hi[k] = std::max(b.hi[k], p[k]);
+            piece.lo[k] = std::min(piece.lo[k], p[k]);
+            piece.hi[k] = std::max(piece.hi[k], p[k]);
         }
+        piece.weight += v.a;
+        ++piece.vertices;
     }
-    if (small.empty()) return;
+    bool any = false;
+    for (Piece& p : pieces) {
+        const float dx = p.hi[0] - p.lo[0], dy = p.hi[1] - p.lo[1], dz = p.hi[2] - p.lo[2];
+        const float extent = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const double observed = p.weight / p.vertices;
+        p.drop = extent < 0.06f || (extent < 0.20f && observed < 20.0) || (extent < 0.45f && observed < 10.0);
+        any = any || p.drop;
+    }
+    if (!any) return;
     size_t out = 0;
     for (size_t i = 0; i < mesh.indices.size(); i += 3) {
-        const uint32_t s = slot[findRoot(parent, mesh.indices[i])];
-        if (s != ~0u) {
-            const Bounds& b = small[s];
-            const float dx = b.hi[0] - b.lo[0], dy = b.hi[1] - b.lo[1], dz = b.hi[2] - b.lo[2];
-            if (dx * dx + dy * dy + dz * dz < minExtent * minExtent) continue;
-        }
+        if (pieces[slot[findRoot(parent, mesh.indices[i])]].drop) continue;
         for (int k = 0; k < 3; ++k) mesh.indices[out++] = mesh.indices[i + k];
     }
     mesh.indices.resize(out);
@@ -180,7 +196,34 @@ void relax(MeshData& mesh) {
     }
 }
 
+// Puts vertices that belong to a known floor or wall exactly on it. This also
+// repairs parts drawn before the plane was known.
+void iron(MeshData& mesh, const std::vector<PlaneMap::Plane>& planes) {
+    if (planes.empty()) return;
+    for (MeshVertex& v : mesh.vertices) {
+        const Vec3 p(v.px, v.py, v.pz), n(v.nx, v.ny, v.nz);
+        // Fine blocks hold deliberate detail, so less is absorbed there.
+        const float reach = v.r >= 16 ? 0.008f : v.r >= 8 ? 0.022f : 0.035f;
+        float best = reach;
+        const PlaneMap::Plane* on = nullptr;
+        for (const PlaneMap::Plane& plane : planes) {
+            const float d = std::fabs(plane.distance(p));
+            if (d < best && plane.normal.dot(n) > 0.8f) {
+                best = d;
+                on = &plane;
+            }
+        }
+        if (!on) continue;
+        const float amount = clampf((1.f - best / reach) * 3.f, 0.f, 1.f);
+        const Vec3 moved = p - on->normal * (on->distance(p) * amount);
+        v.px = moved.x;
+        v.py = moved.y;
+        v.pz = moved.z;
+    }
+}
+
 void computeNormals(MeshData& mesh) {
+    for (MeshVertex& v : mesh.vertices) v.nx = v.ny = v.nz = 0.f;
     for (size_t i = 0; i < mesh.indices.size(); i += 3) {
         MeshVertex& a = mesh.vertices[mesh.indices[i]];
         MeshVertex& b = mesh.vertices[mesh.indices[i + 1]];
@@ -209,12 +252,23 @@ void computeNormals(MeshData& mesh) {
 }  // namespace
 
 std::shared_ptr<MeshData> assembleSurface(
-    const std::vector<std::shared_ptr<const SurfacePatch>>& patches, float voxelSize) {
+    const std::vector<std::shared_ptr<const SurfacePatch>>& patches,
+    const std::vector<PlaneMap::Plane>& planes) {
     auto mesh = std::make_shared<MeshData>();
     weld(patches, *mesh);
-    dropDebris(*mesh, voxelSize);
+    dropDebris(*mesh);
     relax(*mesh);
     computeNormals(*mesh);
+    if (!planes.empty()) {
+        iron(*mesh, planes);
+        computeNormals(*mesh);
+    }
+    for (MeshVertex& v : mesh->vertices) {
+        v.r = 178;
+        v.g = 196;
+        v.b = 204;
+        v.a = 255;
+    }
     mesh->triangleCount = static_cast<uint32_t>(mesh->indices.size() / 3);
     mesh->version = nextStaticMeshVersion();
     return mesh;

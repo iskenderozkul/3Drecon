@@ -17,10 +17,6 @@
 namespace recon {
 namespace {
 
-// AR mode draws the fused surface over the camera image. Half opacity keeps
-// the scan legible while the real object stays visible through it; modes 1-3
-// stay fully opaque because they are diagnostics, not the live overlay.
-constexpr float kOverlayAlpha = 0.55f;
 constexpr float kDynamicAlpha = 0.85f;
 
 const char* kBackgroundVertex = R"(#version 300 es
@@ -70,57 +66,22 @@ uniform vec3 uCameraPos;
 uniform float uAlpha;
 out vec4 fragColor;
 
-vec3 jet(float t) {
-    t = clamp(t, 0.0, 1.0);
-    return clamp(vec3(1.5 - abs(4.0 * t - 3.0),
-                      1.5 - abs(4.0 * t - 2.0),
-                      1.5 - abs(4.0 * t - 1.0)), 0.0, 1.0);
-}
-
 void main() {
+    if (uMode == 0 || uMode == 6) {
+        fragColor = vec4(0.25, 0.95, 0.85, uAlpha);
+        return;
+    }
     vec3 n = normalize(vNormal);
-    vec3 toEye = normalize(uCameraPos - vWorld);
-    // Two-sided: a flipped face still gets lit instead of turning black, which
-    // is what made the overlay look like dark torn patches.
-    float diffuse = abs(dot(n, toEye));
-
-    if (uMode == 1) {
-        fragColor = vec4(0.10, 0.92, 1.0, 1.0);
-        return;
-    }
-    if (uMode == 2) {
-        fragColor = vec4(n * 0.5 + 0.5, 1.0);
-        return;
-    }
-    if (uMode == 3) {
-        float dist = length(uCameraPos - vWorld);
-        float t = clamp((dist - 0.3) / 3.5, 0.0, 1.0);
-        fragColor = vec4(jet(t) * (0.45 + 0.55 * diffuse), 1.0);
-        return;
-    }
+    // Two-sided: a flipped face still gets lit instead of turning black.
+    float diffuse = abs(dot(n, normalize(uCameraPos - vWorld)));
     if (uMode == 5) {
         fragColor = vec4(vColor.rgb * (0.32 + 0.68 * diffuse), uAlpha);
         return;
     }
-    if (uMode == 4) {
-        // Model viewer: opaque, lit from the viewer with a soft sky term.
-        float sky = 0.5 + 0.5 * n.y;
-        fragColor = vec4(vColor.rgb * (0.42 + 0.48 * diffuse + 0.18 * sky), 1.0);
-        return;
-    }
-    // Scanned surface has the colours of the room behind it, so colour alone
-    // does not show what is already captured. A 10 cm world grid does.
-    vec3 cell = vWorld * 10.0;
-    vec3 rate = max(fwidth(cell), vec3(1e-4));
-    vec3 line = abs(fract(cell - 0.5) - 0.5) / rate + step(0.75, abs(n)) * 100.0;
-    float grid = 1.0 - clamp(min(line.x, min(line.y, line.z)), 0.0, 1.0);
-    grid *= clamp(1.2 - 2.0 * max(rate.x, max(rate.y, rate.z)), 0.0, 1.0);
-    // The surface sits over the live camera image, so it is drawn as a
-    // depth-tested translucent layer: the nearest shell blends with the real
-    // object behind it instead of hiding it like an opaque blanket.
-    vec3 lit = vColor.rgb * (0.32 + 0.68 * diffuse);
-    vec3 accent = vec3(0.25, 0.95, 0.85);
-    fragColor = vec4(mix(mix(lit, accent, 0.12), accent, grid * 0.8), max(uAlpha, grid * 0.9));
+    // One plain colour; light from above keeps floors, walls and edges apart.
+    float sky = 0.5 + 0.5 * n.y;
+    float side = 0.06 * n.x;
+    fragColor = vec4(vec3(0.70, 0.78, 0.82) * (0.34 + 0.44 * diffuse + 0.24 * sky + side), 1.0);
 }
 )";
 
@@ -389,17 +350,16 @@ void GLRenderer::uploadDynamicMesh(const MeshData& mesh) {
 void GLRenderer::ensureLineIndices(const MeshData& mesh) {
     if (uploadedLineVersion_ == mesh.version && lineIndexCount_ > 0) return;
     std::vector<uint32_t> lines;
-    lines.reserve(mesh.indices.size() * 2);
+    lines.reserve(mesh.indices.size() + 64);
     for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
         const uint32_t a = mesh.indices[i];
         const uint32_t b = mesh.indices[i + 1];
         const uint32_t c = mesh.indices[i + 2];
-        lines.push_back(a);
-        lines.push_back(b);
-        lines.push_back(b);
-        lines.push_back(c);
-        lines.push_back(c);
-        lines.push_back(a);
+        // Neighbouring faces run along a shared edge in opposite directions, so
+        // this keeps each inner edge once.
+        if (a < b) { lines.push_back(a); lines.push_back(b); }
+        if (b < c) { lines.push_back(b); lines.push_back(c); }
+        if (c < a) { lines.push_back(c); lines.push_back(a); }
     }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshLineEbo_);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
@@ -437,14 +397,24 @@ void GLRenderer::drawMesh(const std::shared_ptr<const MeshData>& mesh, int mode,
     glUseProgram(meshProgram_);
     glUniformMatrix4fv(meshMvpLoc_, 1, GL_FALSE, mvp);
     glUniform1i(meshModeLoc_, mode);
-    glUniform1f(meshAlphaLoc_, mode == 0 ? kOverlayAlpha : 1.0f);
+    glUniform1f(meshAlphaLoc_, 1.0f);
     glUniform3f(meshCamLoc_, cameraPos[0], cameraPos[1], cameraPos[2]);
 
-    if (mode == 1) {
+    if (mode == 0 || mode == 6) {
         ensureLineIndices(*mesh);
-        if (lineIndexCount_ == 0) return;
-        glBindVertexArray(meshLineVao_);
-        glDrawElements(GL_LINES, lineIndexCount_, GL_UNSIGNED_INT, nullptr);
+        // Depth only: lines behind the nearest surface stay hidden.
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.5f, 2.f);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glBindVertexArray(meshVao_);
+        glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        if (lineIndexCount_ > 0) {
+            glLineWidth(2.f);
+            glBindVertexArray(meshLineVao_);
+            glDrawElements(GL_LINES, lineIndexCount_, GL_UNSIGNED_INT, nullptr);
+        }
     } else {
         glBindVertexArray(meshVao_);
         glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, nullptr);
@@ -499,15 +469,7 @@ void GLRenderer::render(const float* view, const float* projection, int cameraTe
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
-    // Depth testing keeps a single shell (the nearest surface) on screen; the
-    // AR overlay then blends that shell with the camera image instead of
-    // covering it. Diagnostic modes draw opaque.
-    if (mode == 0) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else {
-        glDisable(GL_BLEND);
-    }
+    glDisable(GL_BLEND);
 
     const Mat4 vp = projectionTimesView(view, projection);
     float cameraPos[3];
@@ -519,7 +481,10 @@ void GLRenderer::render(const float* view, const float* projection, int cameraTe
     if (cullBackFaces) glEnable(GL_CULL_FACE);
     drawMesh(mesh, mode, vp.m, cameraPos);
     glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     drawDynamicMesh(dynamicMesh, vp.m, cameraPos);
+    glDisable(GL_BLEND);
     // Anchor markers are UI, not geometry: depth-testing them buries the ring
     // inside the fused surface the anchor was placed on, so the user sees
     // nothing where the anchor actually is.

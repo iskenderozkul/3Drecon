@@ -30,6 +30,7 @@ public:
                 const float* anchorPositions, int anchorCount,
                 const std::shared_ptr<const MeshData>& mesh,
                 const std::shared_ptr<const MeshData>& dynamicMesh, bool cullBackFaces);
+    // Modes: 0 lines and 1 solid over the camera, 4 solid and 6 lines in the viewer.
 
 private:
     GLuint compileShader(GLenum type, const char* source);

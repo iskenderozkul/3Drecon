@@ -3,20 +3,18 @@ package com.example.recon
 import android.graphics.Bitmap
 
 /**
- * Render modes handed to the native overlay shader.
- * [nativeId] must stay in sync with GLRenderer::render in gl/renderer.cpp.
+ * How the model is drawn, over the camera and in the viewer. The ids must stay
+ * in sync with GLRenderer::render in gl/renderer.cpp.
  */
-enum class RenderMode(val title: String, val nativeId: Int) {
-    AR_OVERLAY("Kamera", 0),
-    WIREFRAME("Tel kafes", 1),
-    NORMALS("Yüzey yönü", 2),
-    DEPTH_HEATMAP("Mesafe", 3)
+enum class RenderMode(val title: String, val overlayId: Int, val viewerId: Int) {
+    LINES("Çizgi", 0, 6),
+    SOLID("Düz renk", 1, 4)
 }
 
 /** Size of the scanned model in metres, aligned to its walls. */
 data class ModelSize(val width: Float, val depth: Float, val height: Float)
 
-/** World-locked AR anchor as exposed to the UI. */
+/** Marker fixed to the scanned model, in model coordinates. */
 data class ReconAnchor(
     val id: Long,
     val label: String,

@@ -8,6 +8,7 @@ add_library(recon SHARED
         core/engine.cpp
         core/keyframe_manager.cpp
         fusion/fast_fusion.cpp
+        fusion/plane_map.cpp
         fusion/surface_assembler.cpp
         core/mesh_selftest.cpp
         mvs/census.cpp

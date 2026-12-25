@@ -123,7 +123,7 @@ fun ExportMeshSheet(
 
                 FormatCard(
                     title = "PLY",
-                    description = "Metin, renkli köşeler",
+                    description = "Metin tabanlı nokta ve yüzey",
                     isSelected = selectedFormat == "PLY",
                     enabled = !exporting,
                     onClick = { selectedFormat = "PLY" },

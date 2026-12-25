@@ -50,6 +50,12 @@ object NativeRecon {
         anchors: FloatArray
     ): Boolean
 
+    /**
+     * Map position under the screen centre for this camera [view], or [fallback]
+     * metres ahead when no model is there (0 = return false instead).
+     */
+    external fun pickCenter(handle: Long, view: FloatArray, fallback: Float, out: FloatArray): Boolean
+
     external fun getStats(handle: Long, floats: FloatArray, ints: IntArray)
     /** true selects the Tango core; switching clears the current scan. */
     external fun setClassicCore(handle: Long, classic: Boolean)

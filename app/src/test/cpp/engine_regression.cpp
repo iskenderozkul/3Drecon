@@ -29,7 +29,7 @@ void waitUntil(Predicate ready) {
     }
 }
 
-void submit(Engine& engine, int index, float x, bool withDepth = true) {
+void submit(Engine& engine, int index, float x, bool withDepth = true, uint16_t depthMm = 1800) {
     recon::FrameInput f;
     f.tracking = f.depthApiActive = true;
     f.tx = x;
@@ -44,7 +44,7 @@ void submit(Engine& engine, int index, float x, bool withDepth = true) {
         f.depthWidth = 160;
         f.depthHeight = 120;
         f.Kdepth = {140, 140, 79.5f, 59.5f, 160, 120};
-        f.depthMm.assign(160 * 120, 1800);
+        f.depthMm.assign(160 * 120, depthMm);
     }
     const int before = engine.framesProcessed();
     engine.submitFrame(std::move(f));
@@ -59,7 +59,13 @@ void testRelocalization() {
     check(engine.interruption() == Engine::Interruption::None, "empty scan should auto-reset");
     for (int i = 2; i < 16; ++i) submit(engine, i, 1.f);
     check(engine.exportMesh("before.obj", "OBJ"), "baseline OBJ export");
-    submit(engine, 16, 2.f);
+    // The tracker's world shifts by a metre but the phone still sees the same
+    // wall: the scan goes on, and the correction undoes the shift.
+    for (int i = 16; i < 24; ++i) submit(engine, i, 2.f);
+    check(engine.interruption() == Engine::Interruption::None, "a recognised place must not stop the scan");
+    check(std::abs(engine.mapCorrection().shift.x + 1.f) < 0.05f, "correction must undo the jump");
+    // Now it jumps somewhere that does not fit the model at all.
+    for (int i = 24; i < 40; ++i) submit(engine, i, 3.5f, true, 3600);
     check(engine.interruption() == Engine::Interruption::Relocalized, "expected scan protection");
     // The display mesh is published in the background; let it catch up.
     std::this_thread::sleep_for(500ms);
@@ -68,7 +74,7 @@ void testRelocalization() {
     check(engine.exportMesh("kept.ply", "PLY"), "export after interruption");
     engine.setScanning(false);
     engine.setScanning(true);
-    for (int i = 17; i < 23; ++i) submit(engine, i, 2.f);
+    for (int i = 40; i < 46; ++i) submit(engine, i, 3.5f);
     check(engine.mesh() == original, "later poses changed the protected scan");
     check(!engine.exportMesh("/dev/full", "PLY"), "write error reported as success");
     check(engine.exportMesh("after.ply", "PLY"), "retry after failed export");
@@ -93,7 +99,7 @@ void testRelocalization() {
     engine.reset();
     waitUntil([&] { return engine.interruption() == Engine::Interruption::None; });
     check(engine.triangleCount() == 0, "explicit reset did not clear mesh");
-    submit(engine, 23, 2.f);
+    submit(engine, 46, 3.5f);
     check(engine.keyframeCount() == 1, "new scan did not resume");
 }
 
