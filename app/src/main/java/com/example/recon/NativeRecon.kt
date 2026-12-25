@@ -51,10 +51,23 @@ object NativeRecon {
     ): Boolean
 
     external fun getStats(handle: Long, floats: FloatArray, ints: IntArray)
+    /** true selects the Tango core; switching clears the current scan. */
+    external fun setClassicCore(handle: Long, classic: Boolean)
+
+    /** Fills [out] with centre xyz, width, depth, height (metres) and yaw (radians). */
+    external fun modelBounds(handle: Long, out: FloatArray): Boolean
     external fun setScanning(handle: Long, scanning: Boolean)
     external fun reset(handle: Long)
     external fun exportMesh(handle: Long, path: String, format: String): Boolean
     external fun depthPreview(handle: Long, depthOut: IntArray, confidenceOut: IntArray)
     external fun hasMesh(handle: Long): Boolean
     external fun getDiagnostics(handle: Long): String
+
+    /**
+     * Runs the deterministic synthetic-scene mesh test in native code and
+     * returns its multi-line report. Static in the native sense: it builds its
+     * own reconstruction instances, so no handle is needed and the live scan is
+     * untouched. Call it from a background thread.
+     */
+    external fun runMeshSelfTest(): String
 }

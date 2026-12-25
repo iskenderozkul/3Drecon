@@ -18,6 +18,14 @@
 namespace recon {
 namespace {
 
+// Taubin λ|μ smoothing flattens the high-frequency marching-cubes noise but the
+// adjacency build and four passes run on the live worker thread that also
+// fuses depth. At ~200k triangles it costs hundreds of ms per publish and
+// collapsed fps from ~30 to ~1-10 (oturum_scan_20261115_141012.txt, ms=1539-
+// 1876), which the user read as "the mesh never updates". Keep the code for
+// evaluation but do not call it on the live path.
+constexpr bool kEnableTaubinSmooth = false;
+
 inline double nowSeconds() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
@@ -34,6 +42,40 @@ inline uint64_t gridKey(const std::array<int, 3>& index) {
     const uint64_t z = static_cast<uint64_t>(index[2] & 0x1FFFFF);
     return (x << 42) | (y << 21) | z;
 }
+
+inline uint64_t edgeKey(uint32_t a, uint32_t b) {
+    const uint32_t lo = std::min(a, b);
+    const uint32_t hi = std::max(a, b);
+    return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+}
+
+uint32_t findRoot(std::vector<uint32_t>& parent, uint32_t i) {
+    while (parent[i] != i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    return i;
+}
+
+// Grid key for the vertex weld pass. Cell size equals the weld tolerance and
+// the neighbour scan covers the surrounding cells, so points within the
+// tolerance that straddle a cell border still find each other.
+struct WeldKey {
+    int x, y, z;
+    bool operator==(const WeldKey& o) const { return x == o.x && y == o.y && z == o.z; }
+};
+struct WeldKeyHash {
+    size_t operator()(const WeldKey& k) const {
+        uint64_t h = 1469598103934665603ULL;
+        const uint32_t v[3] = {static_cast<uint32_t>(k.x), static_cast<uint32_t>(k.y),
+                               static_cast<uint32_t>(k.z)};
+        for (int i = 0; i < 3; ++i) {
+            h ^= v[i];
+            h *= 1099511628211ULL;
+        }
+        return static_cast<size_t>(h);
+    }
+};
 
 // The library has no C++ ABI of its own (plain C entry points), and loading it
 // with DT_NEEDED would make the whole app fail to start if the device cannot
@@ -156,9 +198,10 @@ TangoRecon::~TangoRecon() {
     context_ = nullptr;
 }
 
-bool TangoRecon::init(double resolution, double maxDepth) {
+bool TangoRecon::init(double resolution, double maxDepth, double minDepth) {
     resolution_ = resolution;
     maxDepth_ = maxDepth;
+    minDepth_ = minDepth;
     if (context_) return true;
     TangoApi& a = api();
     if (!a.ok) return false;
@@ -173,7 +216,7 @@ bool TangoRecon::init(double resolution, double maxDepth) {
     // ceiling matches the engine's feed cap: past 6 m ARCore extrapolates and
     // the extra volume only stores noise.
     a.configSetDouble(config, "resolution", resolution_);
-    a.configSetDouble(config, "min_depth", 0.20);
+    a.configSetDouble(config, "min_depth", minDepth_);
     a.configSetDouble(config, "max_depth", maxDepth_);
     a.configSetBool(config, "generate_color", true);
     // Tango's own visibility clearing replaces our hand-written carve; it is
@@ -205,10 +248,11 @@ bool TangoRecon::init(double resolution, double maxDepth) {
     return true;
 }
 
-void TangoRecon::applyProfile(double resolution, double maxDepth) {
+void TangoRecon::applyProfile(double resolution, double maxDepth, double minDepth) {
     if (context_ &&
         std::fabs(resolution - resolution_) < 1e-6 &&
-        std::fabs(maxDepth - maxDepth_) < 1e-6) {
+        std::fabs(maxDepth - maxDepth_) < 1e-6 &&
+        std::fabs(minDepth - minDepth_) < 1e-6) {
         return;
     }
     TangoApi& a = api();
@@ -220,6 +264,7 @@ void TangoRecon::applyProfile(double resolution, double maxDepth) {
     pending_.swap(empty);
     pendingFifo_.clear();
     pendingSet_.clear();
+    deferred_.clear();
     pendingCount_.store(0);
     dirty_ = false;
     lastPublishSeconds_ = 0.0;
@@ -227,7 +272,7 @@ void TangoRecon::applyProfile(double resolution, double maxDepth) {
     lastExtractMs_.store(0.0);
     integrated_.store(0);
     clearSnapshot();
-    init(resolution, maxDepth);
+    init(resolution, maxDepth, minDepth);
 }
 
 void TangoRecon::clearSnapshot() {
@@ -250,6 +295,7 @@ void TangoRecon::reset() {
     pending_.swap(empty);
     pendingFifo_.clear();
     pendingSet_.clear();
+    deferred_.clear();
     pendingCount_.store(0);
     dirty_ = false;
     lastPublishSeconds_ = 0.0;
@@ -257,7 +303,10 @@ void TangoRecon::reset() {
     lastExtractMs_.store(0.0);
     integrated_.store(0);
     clearSnapshot();
-    init();
+    // Keep the profile the engine selected (macro vs room); re-initialising
+    // with the defaults here silently reverted a macro scan to 3 cm voxels
+    // after every user reset.
+    init(resolution_, maxDepth_, minDepth_);
 }
 
 bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
@@ -302,7 +351,7 @@ bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
     if (!(depthK.fx > 1.f && depthK.fy > 1.f && depthK.cx > 0.f && depthK.cy > 0.f)) {
         return false;
     }
-    constexpr float kMinDepthM = 0.20f;
+    const float minDepthF = static_cast<float>(minDepth_);
     const float maxDepthF = static_cast<float>(maxDepth_);
     cloudPoints_.clear();
     cloudPoints_.reserve(static_cast<size_t>(dw) * dh * 4);
@@ -312,7 +361,7 @@ bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
             const uint16_t mm = row[x];
             if (mm == 0) continue;
             const float z = static_cast<float>(mm) * 0.001f;
-            if (z < kMinDepthM || z > maxDepthF) continue;
+            if (z < minDepthF || z > maxDepthF) continue;
             const float px = (static_cast<float>(x) - depthK.cx) / depthK.fx * z;
             const float py = (static_cast<float>(y) - depthK.cy) / depthK.fy * z;
             cloudPoints_.push_back(px);
@@ -382,11 +431,10 @@ bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
         a.updateFromPointCloud(context_, &cloud, &pose, &colorImage, &pose, &updated);
     lastUpdateMs_.store((nowSeconds() - start) * 1000.0);
     if (status != TANGO_3DR_SUCCESS) {
-        static int failures = 0;
-        if (failures < 3) {
+        if (loggedUpdateFailures_ < 3) {
             LOGE("updateFromPointCloud failed: %d (%u points, color %dx%d)", status,
                  static_cast<unsigned>(pointCount), w, h);
-            ++failures;
+            ++loggedUpdateFailures_;
         }
         a.gridDestroy(&updated);
         return false;
@@ -396,8 +444,12 @@ bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
     // budget can ever drain. The old cap cleared the whole queue, so a region
     // the user had just swept could lose every pending cell and stay unmeshed
     // until they happened to aim at it again. Now only the farthest quarter is
-    // dropped; the cells around the camera and the recent backlog survive.
+    // dropped from the live heap, and those cells are parked in deferred_ so
+    // they can be re-queued when the backlog drains. Without that memory the
+    // drop was permanent and showed up as an empty patch in an otherwise
+    // completed wall.
     constexpr size_t kMaxPending = 1536;
+    constexpr size_t kMaxDeferred = 8192;
     if (pending_.size() > kMaxPending) {
         std::vector<SegmentTask> keep;
         keep.reserve(pending_.size());
@@ -410,6 +462,11 @@ bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
                          [](const SegmentTask& a, const SegmentTask& b) {
                              return a.distance2 < b.distance2;
                          });
+        // keep[kKeep..] is the farthest quarter, in unspecified order.
+        for (size_t i = kKeep; i < keep.size(); ++i) {
+            if (deferred_.size() >= kMaxDeferred) deferred_.pop_front();
+            deferred_.push_back(keep[i].index);
+        }
         keep.resize(kKeep);
         pendingSet_.clear();
         pendingFifo_.clear();
@@ -489,6 +546,28 @@ bool TangoRecon::integrate(const FrameInput& frame, const DepthFeed* feed) {
         extracted = true;
     }
     lastExtractMs_.store((nowSeconds() - extractStart) * 1000.0);
+    // Once the live backlog is short, pull a bounded batch of the cells the
+    // cap parked earlier. They are still meshed in the core, so extraction
+    // closes the hole; the batch is small enough that the next frame's depth
+    // integration still has budget.
+    constexpr size_t kPendingLowWater = 384;
+    constexpr size_t kDeferredPerFrame = 96;
+    if (pending_.size() < kPendingLowWater && !deferred_.empty()) {
+        const float cell = static_cast<float>(16.0 * resolution_);
+        for (size_t n = 0; n < kDeferredPerFrame && !deferred_.empty(); ++n) {
+            const std::array<int, 3> key = deferred_.front();
+            deferred_.pop_front();
+            if (!pendingSet_.insert(gridKey(key)).second) continue;
+            const float cx = (static_cast<float>(key[0]) + 0.5f) * cell;
+            const float cy = (static_cast<float>(key[1]) + 0.5f) * cell;
+            const float cz = (static_cast<float>(key[2]) + 0.5f) * cell;
+            const float dx = cx - frame.tx;
+            const float dy = cy - frame.ty;
+            const float dz = cz - frame.tz;
+            pending_.push(SegmentTask{key, dx * dx + dy * dy + dz * dz});
+            pendingFifo_.push_back(key);
+        }
+    }
     pendingCount_.store(static_cast<int>(pending_.size()));
 
     if (extracted) dirty_ = true;
@@ -650,19 +729,410 @@ bool TangoRecon::publishLocked() {
         }
     }
     mesh->triangleCount = static_cast<uint32_t>(totalFaces);
-    static uint32_t version = 1;
-    mesh->version = ++version;
+    mesh->version = nextStaticMeshVersion();
+
+    // Segment boundaries are where a surface looks cut in half: every cached
+    // segment is an independent marching-cubes output, so the same wall can come
+    // out as two chains of triangles with different corner normals. Weld the
+    // coincident vertices, close the short dropout rims the weld leaves behind,
+    // and average the face normals before publishing.
+    weldMesh(*mesh);
+    fillSmallHoles(*mesh);
+    dropSmallBlobs(*mesh);
+    if (kEnableTaubinSmooth) smoothMesh(*mesh);
+    recomputeVertexNormals(*mesh);
+    mesh->triangleCount = static_cast<uint32_t>(mesh->indices.size() / 3);
 
     {
         std::lock_guard<std::mutex> lock(snapshotMutex_);
         snapshot_ = mesh;
     }
-    triangles_.store(static_cast<int>(totalFaces));
-    vertices_.store(static_cast<int>(totalVertices));
+    triangles_.store(static_cast<int>(mesh->triangleCount));
+    vertices_.store(static_cast<int>(mesh->vertices.size()));
     segmentCount_.store(static_cast<int>(segments_.size()));
     dirty_ = false;
     lastPublishSeconds_ = nowSeconds();
     return true;
+}
+
+void TangoRecon::weldMesh(MeshData& mesh) {
+    if (mesh.vertices.size() < 3 || mesh.indices.size() < 3) return;
+    const float kEps = 5e-4f;
+    std::unordered_map<WeldKey, uint32_t, WeldKeyHash> cellIndex;
+    cellIndex.reserve(mesh.vertices.size() * 2);
+    std::vector<uint32_t> rep(mesh.vertices.size(), 0);
+    std::vector<MeshVertex> welded;
+    welded.reserve(mesh.vertices.size());
+
+    for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const MeshVertex& v = mesh.vertices[i];
+        const int baseX = static_cast<int>(std::lround(v.px / kEps));
+        const int baseY = static_cast<int>(std::lround(v.py / kEps));
+        const int baseZ = static_cast<int>(std::lround(v.pz / kEps));
+        uint32_t r = 0;
+        bool found = false;
+        for (int dx = -1; !found && dx <= 1; ++dx) {
+            for (int dy = -1; !found && dy <= 1; ++dy) {
+                for (int dz = -1; !found && dz <= 1; ++dz) {
+                    const auto it = cellIndex.find(WeldKey{baseX + dx, baseY + dy, baseZ + dz});
+                    if (it == cellIndex.end()) continue;
+                    r = it->second;
+                    found = true;
+                }
+            }
+        }
+        if (!found) {
+            r = static_cast<uint32_t>(welded.size());
+            cellIndex.emplace(WeldKey{baseX, baseY, baseZ}, r);
+            welded.push_back(mesh.vertices[i]);
+        }
+        rep[i] = r;
+    }
+
+    std::vector<Vec3> normalAcc(welded.size());
+    std::vector<int> normalCnt(welded.size(), 0);
+    std::vector<uint32_t> newIndices;
+    newIndices.reserve(mesh.indices.size());
+    const size_t triCount = mesh.indices.size() / 3;
+    for (size_t t = 0; t < triCount; ++t) {
+        const uint32_t ia = mesh.indices[t * 3 + 0];
+        const uint32_t ib = mesh.indices[t * 3 + 1];
+        const uint32_t ic = mesh.indices[t * 3 + 2];
+        const uint32_t ra = rep[ia];
+        const uint32_t rb = rep[ib];
+        const uint32_t rc = rep[ic];
+        const Vec3 pa{welded[ra].px, welded[ra].py, welded[ra].pz};
+        const Vec3 pb{welded[rb].px, welded[rb].py, welded[rb].pz};
+        const Vec3 pc{welded[rc].px, welded[rc].py, welded[rc].pz};
+        const Vec3 n = cross(pb - pa, pc - pa);
+        const float nl = n.length();
+        if (nl < 1e-9f) continue;  // welded corners collapsed into one point
+        const Vec3 nn = n / nl;
+        newIndices.push_back(ra);
+        newIndices.push_back(rb);
+        newIndices.push_back(rc);
+        normalAcc[ra] += nn;
+        normalCnt[ra]++;
+        normalAcc[rb] += nn;
+        normalCnt[rb]++;
+        normalAcc[rc] += nn;
+        normalCnt[rc]++;
+    }
+
+    std::vector<MeshVertex> out;
+    out.reserve(welded.size());
+    for (size_t r = 0; r < welded.size(); ++r) {
+        MeshVertex nv = welded[r];
+        if (normalCnt[r] > 0) {
+            const Vec3 n = normalAcc[r];
+            const float nl = n.length();
+            if (nl > 1e-8f) {
+                const Vec3 nn = n / nl;
+                nv.nx = nn.x;
+                nv.ny = nn.y;
+                nv.nz = nn.z;
+            }
+        }
+        out.push_back(nv);
+    }
+
+    mesh.vertices.swap(out);
+    mesh.indices.swap(newIndices);
+    mesh.triangleCount = static_cast<uint32_t>(newIndices.size() / 3);
+}
+
+void TangoRecon::fillSmallHoles(MeshData& mesh) {
+    constexpr size_t kMaxLoopVertices = 32u;
+    constexpr float kMaxPerimeter = 0.12f;
+
+    if (mesh.vertices.size() < 3 || mesh.indices.size() < 3) return;
+    const size_t triCount = mesh.indices.size() / 3;
+    std::unordered_map<uint64_t, int> edgeUses;
+    edgeUses.reserve(triCount * 2 + 1);
+    for (size_t i = 0; i < triCount; ++i) {
+        const uint32_t ia = mesh.indices[i * 3 + 0];
+        const uint32_t ib = mesh.indices[i * 3 + 1];
+        const uint32_t ic = mesh.indices[i * 3 + 2];
+        ++edgeUses[edgeKey(ia, ib)];
+        ++edgeUses[edgeKey(ib, ic)];
+        ++edgeUses[edgeKey(ic, ia)];
+    }
+
+    // Directed boundary edges: a triangle wound (a,b,c) has the outside of the
+    // surface on its right, so the rim successor of b is a.
+    std::unordered_map<uint32_t, uint32_t> succ;
+    std::unordered_set<uint32_t> ambiguous;
+    succ.reserve(4096);
+    for (size_t i = 0; i < triCount; ++i) {
+        const uint32_t ia = mesh.indices[i * 3 + 0];
+        const uint32_t ib = mesh.indices[i * 3 + 1];
+        const uint32_t ic = mesh.indices[i * 3 + 2];
+        const uint32_t pairs[3][2] = {{ia, ib}, {ib, ic}, {ic, ia}};
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t a = pairs[k][0];
+            const uint32_t b = pairs[k][1];
+            if (edgeUses[edgeKey(a, b)] != 1) continue;
+            if (!succ.emplace(b, a).second) ambiguous.insert(b);
+        }
+    }
+    if (succ.empty()) return;
+
+    const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+    std::unordered_set<uint32_t> visited;
+    visited.reserve(succ.size());
+    std::vector<uint32_t> loop;
+    std::vector<MeshVertex> fillVerts;
+    std::vector<uint32_t> fillIndex;
+
+    for (const auto& start : succ) {
+        if (visited.count(start.first) || ambiguous.count(start.first)) continue;
+        loop.clear();
+        uint32_t v = start.first;
+        float perimeter = 0.f;
+        bool ok = true;
+        while (visited.insert(v).second) {
+            loop.push_back(v);
+            if (loop.size() > kMaxLoopVertices) break;
+            if (ambiguous.count(v)) {
+                ok = false;
+                break;
+            }
+            const auto next = succ.find(v);
+            if (next == succ.end()) break;
+            const uint32_t a = v;
+            const uint32_t b = next->second;
+            const float dx = mesh.vertices[a].px - mesh.vertices[b].px;
+            const float dy = mesh.vertices[a].py - mesh.vertices[b].py;
+            const float dz = mesh.vertices[a].pz - mesh.vertices[b].pz;
+            perimeter += std::sqrt(dx * dx + dy * dy + dz * dz);
+            v = next->second;
+            if (v == start.first) break;
+        }
+        if (!ok || v != start.first || loop.size() < 3 || loop.size() > kMaxLoopVertices) continue;
+        if (perimeter > kMaxPerimeter) continue;
+
+        float cx = 0.f, cy = 0.f, cz = 0.f;
+        float nx = 0.f, ny = 0.f, nz = 0.f;
+        float cr = 0.f, cg = 0.f, cb = 0.f;
+        for (const uint32_t index : loop) {
+            const MeshVertex& iv = mesh.vertices[index];
+            cx += iv.px;
+            cy += iv.py;
+            cz += iv.pz;
+            nx += iv.nx;
+            ny += iv.ny;
+            nz += iv.nz;
+            cr += iv.r;
+            cg += iv.g;
+            cb += iv.b;
+        }
+        const float inv = 1.f / static_cast<float>(loop.size());
+        const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl < 1e-6f) continue;
+        const uint32_t centre = base + static_cast<uint32_t>(fillVerts.size());
+        MeshVertex cmv;
+        cmv.px = cx * inv;
+        cmv.py = cy * inv;
+        cmv.pz = cz * inv;
+        cmv.nx = nx / nl;
+        cmv.ny = ny / nl;
+        cmv.nz = nz / nl;
+        cmv.r = static_cast<uint8_t>(cr * inv);
+        cmv.g = static_cast<uint8_t>(cg * inv);
+        cmv.b = static_cast<uint8_t>(cb * inv);
+        cmv.a = 255;
+        fillVerts.push_back(cmv);
+
+        for (size_t i = 0; i < loop.size(); ++i) {
+            const uint32_t a = loop[i];
+            const uint32_t b = loop[(i + 1) % loop.size()];
+            fillIndex.push_back(centre);
+            fillIndex.push_back(b);
+            fillIndex.push_back(a);
+        }
+    }
+
+    if (fillIndex.empty()) return;
+
+    mesh.vertices.insert(mesh.vertices.end(), fillVerts.begin(), fillVerts.end());
+    mesh.indices.insert(mesh.indices.end(), fillIndex.begin(), fillIndex.end());
+}
+
+void TangoRecon::dropSmallBlobs(MeshData& mesh) {
+    constexpr uint32_t kMinBlobFaces = 12u;
+    constexpr float kMinBlobExtent = 0.04f;
+
+    if (mesh.vertices.size() == 0 || mesh.indices.size() == 0) return;
+    const size_t verts = mesh.vertices.size();
+    const size_t faces = mesh.indices.size() / 3;
+    if (faces == 0) return;
+
+    std::vector<uint32_t> parent(verts);
+    for (uint32_t i = 0; i < verts; ++i) parent[i] = i;
+    for (size_t i = 0; i < faces; ++i) {
+        const uint32_t a = findRoot(parent, mesh.indices[i * 3]);
+        for (int k = 1; k < 3; ++k) {
+            const uint32_t b = findRoot(parent, mesh.indices[i * 3 + k]);
+            if (b != a) parent[b] = a;
+        }
+    }
+    for (uint32_t i = 0; i < verts; ++i) parent[i] = findRoot(parent, i);
+
+    std::vector<uint32_t> facesPerRoot(verts, 0);
+    std::vector<float> lo(verts * 3, 0.f);
+    std::vector<float> hi(verts * 3, 0.f);
+    std::vector<uint8_t> seen(verts, 0);
+    for (size_t i = 0; i < faces; ++i) ++facesPerRoot[parent[mesh.indices[i * 3]]];
+    for (uint32_t v = 0; v < verts; ++v) {
+        const uint32_t r = parent[v];
+        const MeshVertex& mv = mesh.vertices[v];
+        const float c[3] = {mv.px, mv.py, mv.pz};
+        for (int k = 0; k < 3; ++k) {
+            const float val = c[k];
+            if (!seen[r]) {
+                lo[static_cast<size_t>(r) * 3 + k] = val;
+                hi[static_cast<size_t>(r) * 3 + k] = val;
+            } else {
+                lo[static_cast<size_t>(r) * 3 + k] = std::min(lo[static_cast<size_t>(r) * 3 + k], val);
+                hi[static_cast<size_t>(r) * 3 + k] = std::max(hi[static_cast<size_t>(r) * 3 + k], val);
+            }
+        }
+        seen[r] = 1;
+    }
+
+    uint32_t mainRoot = 0;
+    for (uint32_t v = 0; v < verts; ++v) {
+        if (facesPerRoot[v] > facesPerRoot[mainRoot]) mainRoot = v;
+    }
+
+    std::vector<uint32_t> kept;
+    kept.reserve(mesh.indices.size());
+    size_t droppedFaces = 0;
+    for (size_t i = 0; i < faces; ++i) {
+        const uint32_t r = parent[mesh.indices[i * 3]];
+        bool keep = (r == mainRoot) || (facesPerRoot[r] >= kMinBlobFaces);
+        if (!keep) {
+            const float dx = hi[static_cast<size_t>(r) * 3] - lo[static_cast<size_t>(r) * 3];
+            const float dy = hi[static_cast<size_t>(r) * 3 + 1] - lo[static_cast<size_t>(r) * 3 + 1];
+            const float dz = hi[static_cast<size_t>(r) * 3 + 2] - lo[static_cast<size_t>(r) * 3 + 2];
+            keep = std::sqrt(dx * dx + dy * dy + dz * dz) >= kMinBlobExtent;
+        }
+        if (keep) {
+            kept.push_back(mesh.indices[i * 3]);
+            kept.push_back(mesh.indices[i * 3 + 1]);
+            kept.push_back(mesh.indices[i * 3 + 2]);
+        } else {
+            ++droppedFaces;
+        }
+    }
+    if (droppedFaces > 0) mesh.indices.assign(kept.begin(), kept.end());
+}
+
+void TangoRecon::smoothMesh(MeshData& mesh) {
+    if (mesh.vertices.size() < 4 || mesh.indices.size() < 9) return;
+    const size_t triCount = mesh.indices.size() / 3;
+    const size_t vCount = mesh.vertices.size();
+
+    // Count each edge's usage across the whole mesh: an edge that appears in
+    // exactly one triangle is on the open boundary and its vertices never move.
+    std::unordered_map<uint64_t, int> edgeUses;
+    edgeUses.reserve(triCount * 2 + 1);
+    for (size_t i = 0; i < triCount; ++i) {
+        const uint32_t a = mesh.indices[i * 3 + 0];
+        const uint32_t b = mesh.indices[i * 3 + 1];
+        const uint32_t c = mesh.indices[i * 3 + 2];
+        ++edgeUses[edgeKey(a, b)];
+        ++edgeUses[edgeKey(b, c)];
+        ++edgeUses[edgeKey(c, a)];
+    }
+    std::vector<uint8_t> boundary(vCount, 0);
+    for (const auto& entry : edgeUses) {
+        if (entry.second != 1) continue;
+        boundary[static_cast<uint32_t>(entry.first >> 32)] = 1;
+        boundary[static_cast<uint32_t>(entry.first & 0xFFFFFFFFull)] = 1;
+    }
+
+    std::vector<std::vector<uint32_t>> neighbors(vCount);
+    for (size_t i = 0; i < triCount; ++i) {
+        const uint32_t a = mesh.indices[i * 3 + 0];
+        const uint32_t b = mesh.indices[i * 3 + 1];
+        const uint32_t c = mesh.indices[i * 3 + 2];
+        neighbors[a].push_back(b);
+        neighbors[a].push_back(c);
+        neighbors[b].push_back(a);
+        neighbors[b].push_back(c);
+        neighbors[c].push_back(a);
+        neighbors[c].push_back(b);
+    }
+
+    std::vector<Vec3> pos(vCount);
+    for (size_t i = 0; i < vCount; ++i) {
+        pos[i] = Vec3{mesh.vertices[i].px, mesh.vertices[i].py, mesh.vertices[i].pz};
+    }
+
+    constexpr float kLambda = 0.5f;
+    constexpr float kMu = -0.53f;
+    auto pass = [&](float factor) {
+        std::vector<Vec3> next = pos;
+        for (size_t i = 0; i < vCount; ++i) {
+            if (boundary[i] || neighbors[i].empty()) continue;
+            Vec3 acc;
+            for (const uint32_t n : neighbors[i]) acc += pos[n];
+            const float inv = 1.f / static_cast<float>(neighbors[i].size());
+            next[i] += (acc * inv - pos[i]) * factor;
+        }
+        pos.swap(next);
+    };
+
+    // Alternate expansion and contraction so sharp corners are not swallowed.
+    pass(kLambda);
+    pass(kMu);
+    pass(kLambda);
+    pass(kMu);
+
+    for (size_t i = 0; i < vCount; ++i) {
+        mesh.vertices[i].px = pos[i].x;
+        mesh.vertices[i].py = pos[i].y;
+        mesh.vertices[i].pz = pos[i].z;
+    }
+}
+
+void TangoRecon::recomputeVertexNormals(MeshData& mesh) {
+    const size_t nv = mesh.vertices.size();
+    std::vector<Vec3> acc(nv);
+    std::vector<int> cnt(nv, 0);
+    const size_t triCount = mesh.indices.size() / 3;
+    for (size_t i = 0; i < triCount; ++i) {
+        const uint32_t ia = mesh.indices[i * 3 + 0];
+        const uint32_t ib = mesh.indices[i * 3 + 1];
+        const uint32_t ic = mesh.indices[i * 3 + 2];
+        if (ia >= nv || ib >= nv || ic >= nv) continue;
+        const Vec3 pa{mesh.vertices[ia].px, mesh.vertices[ia].py, mesh.vertices[ia].pz};
+        const Vec3 pb{mesh.vertices[ib].px, mesh.vertices[ib].py, mesh.vertices[ib].pz};
+        const Vec3 pc{mesh.vertices[ic].px, mesh.vertices[ic].py, mesh.vertices[ic].pz};
+        const Vec3 n = cross(pb - pa, pc - pa);
+        const float nl = n.length();
+        if (nl < 1e-9f) continue;
+        const Vec3 nn = n / nl;
+        acc[ia] += nn;
+        cnt[ia]++;
+        acc[ib] += nn;
+        cnt[ib]++;
+        acc[ic] += nn;
+        cnt[ic]++;
+    }
+    for (size_t i = 0; i < nv; ++i) {
+        if (cnt[i] > 0) {
+            const Vec3 n = acc[i];
+            const float nl = n.length();
+            if (nl > 1e-8f) {
+                const Vec3 nn = n / nl;
+                mesh.vertices[i].nx = nn.x;
+                mesh.vertices[i].ny = nn.y;
+                mesh.vertices[i].nz = nn.z;
+            }
+        }
+    }
 }
 
 void TangoRecon::publish(bool force) {

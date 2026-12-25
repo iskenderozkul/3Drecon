@@ -7,6 +7,8 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import android.graphics.Color
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.recon.NativeRecon
 import com.example.recon.ScanLog
 import com.example.ui.ReconScreen
 import com.example.ui.theme.CyanAccent
@@ -50,7 +53,7 @@ class MainActivity : ComponentActivity() {
 
     private var cameraGranted by mutableStateOf(false)
     private var arReady by mutableStateOf(false)
-    private var statusMessage by mutableStateOf("Preparing the AR scanner…")
+    private var statusMessage by mutableStateOf("Tarayıcı hazırlanıyor…")
 
     /** Set when the previous run died without writing its clean end marker. */
     private var crashedSession by mutableStateOf<File?>(null)
@@ -65,7 +68,7 @@ class MainActivity : ComponentActivity() {
         if (granted) {
             ensureArCore()
         } else {
-            statusMessage = "Camera access is required to scan your surroundings."
+            statusMessage = "Ortamı taramak için kamera izni gerekiyor."
         }
     }
 
@@ -82,12 +85,16 @@ class MainActivity : ComponentActivity() {
         sessionLog.log(
             "previous_session=" + (crashedSession?.name ?: "clean")
         )
+        // Developer check, off by default: it builds a second volume and used to
+        // compete with the first seconds of every scan.
+        //   adb shell am start -n com.example.mobile3drecon/com.example.MainActivity --ez selftest true
+        if (intent.getBooleanExtra("selftest", false)) runMeshSelfTestAsync()
 
         // A scan is continuous work with no touch input; without this flag the
         // system display timeout puts the screen (and the AR session) to sleep
         // mid-scan, which users read as the app doing "power saving".
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        enableEdgeToEdge()
+        enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
 
         setContent {
             Mobile3DReconTheme {
@@ -124,6 +131,31 @@ class MainActivity : ComponentActivity() {
         if (crashedSession == null) {
             requestCameraPermission()
         }
+    }
+
+    // Synthetic mesh check, off the main thread. It builds its
+    // own native reconstruction instances, so it never touches the live scan,
+    // and it needs no camera, no ARCore and no permissions: the numbers are
+    // available even when the device cannot scan. The report goes into the
+    // session log and into its own file so two builds can be compared line by
+    // line without rerunning a whole scan.
+    private fun runMeshSelfTestAsync() {
+        Thread({
+            // Let the first camera frames and the ARCore session settle: the
+            // check allocates its own reconstruction volume, and two volumes
+            // growing at the same instant is the only moment this could add
+            // memory pressure to a scan that is already running.
+            runCatching { Thread.sleep(1500) }
+            val report = runCatching { NativeRecon.runMeshSelfTest() }
+                .getOrElse { "selftest error=${it.javaClass.simpleName}: ${it.message}" }
+            val file = runCatching { sessionLog.writeReport("selftest", report) }.getOrNull()
+            runOnUiThread {
+                if (this::sessionLog.isInitialized) {
+                    sessionLog.logBlock(report)
+                    sessionLog.log("selftest_report=${file?.name ?: "unwritten"}")
+                }
+            }
+        }, "mesh-selftest").start()
     }
 
     override fun onStart() {
@@ -219,18 +251,18 @@ class MainActivity : ComponentActivity() {
                 }
                 ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
                     sessionLog.log("stage=arcore_install_requested status=$status")
-                    statusMessage = "Installing Google Play Services for AR…"
+                    statusMessage = "AR için Google Play Hizmetleri kuruluyor…"
                 }
             }
         } catch (e: UnavailableDeviceNotCompatibleException) {
             sessionLog.log("stage=arcore_error incompatible")
-            statusMessage = "This device does not support ARCore, which the 3D scanner requires."
+            statusMessage = "Bu cihaz ARCore desteklemiyor; tarayıcı ARCore olmadan çalışamaz."
         } catch (e: UnavailableUserDeclinedInstallationException) {
             sessionLog.log("stage=arcore_error declined")
-            statusMessage = "Google Play Services for AR is required. Install it and relaunch the app."
+            statusMessage = "AR için Google Play Hizmetleri gerekli. Kurup uygulamayı yeniden aç."
         } catch (e: Exception) {
             sessionLog.log("stage=arcore_error ${e.javaClass.simpleName}: ${e.message}")
-            statusMessage = "ARCore could not be started: ${e.message}"
+            statusMessage = "ARCore başlatılamadı: ${e.message}"
         }
     }
 
@@ -250,21 +282,21 @@ private fun StartupScreen(message: String, onRequestPermission: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                text = "3D SCANNER",
+                text = "3B Tarayıcı",
                 color = TextPrimary,
                 fontSize = 22.sp
             )
             Text(
                 text = message,
                 color = TextSecondary,
-                fontSize = 13.sp,
+                fontSize = 15.sp,
                 textAlign = TextAlign.Center
             )
             Button(
                 onClick = onRequestPermission,
                 colors = ButtonDefaults.buttonColors(containerColor = CyanAccent)
             ) {
-                Text(text = "Grant camera access", fontSize = 13.sp)
+                Text(text = "Kamera izni ver", fontSize = 15.sp)
             }
         }
     }
@@ -286,31 +318,31 @@ private fun RecoveryScreen(logFile: File, onShare: () -> Unit, onContinue: () ->
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "SAFE MODE",
+                text = "Önceki tarama yarıda kaldı",
                 color = TextPrimary,
                 fontSize = 22.sp
             )
             Text(
-                text = "The previous session ended unexpectedly. Its log is saved and " +
-                    "can be shared before the scanner starts again.",
+                text = "Uygulama beklenmedik şekilde kapandı. İstersen günlüğü paylaş, " +
+                    "sonra taramaya devam et.",
                 color = TextSecondary,
-                fontSize = 13.sp,
+                fontSize = 15.sp,
                 textAlign = TextAlign.Center
             )
             Text(
                 text = logFile.name,
                 color = CyanAccent,
-                fontSize = 11.sp
+                fontSize = 13.sp
             )
             Spacer(modifier = Modifier.height(4.dp))
             Button(
                 onClick = onShare,
                 colors = ButtonDefaults.buttonColors(containerColor = CyanAccent)
             ) {
-                Text(text = "Share previous log", fontSize = 13.sp)
+                Text(text = "Günlüğü paylaş", fontSize = 15.sp)
             }
             OutlinedButton(onClick = onContinue) {
-                Text(text = "Continue to scanner", color = TextPrimary, fontSize = 13.sp)
+                Text(text = "Taramaya geç", color = TextPrimary, fontSize = 15.sp)
             }
         }
     }

@@ -1,3 +1,6 @@
+import java.util.jar.JarOutputStream
+import java.util.jar.Manifest
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -13,8 +16,8 @@ android {
         applicationId = "com.example.mobile3drecon"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.9"
+        versionCode = 14
+        versionName = "3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -33,6 +36,14 @@ android {
             // which ships only for these two ABIs. x86_64 is dropped so the
             // APK cannot end up without a working native core on a phone.
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // The headless synthetic mesh check can also run on the emulator,
+            // which is x86_64. Only a dev build asks for it:
+            //   gradle assembleDebug -PreconEmulator=true
+            // The shipped APK stays arm-only either way.
+            if (project.providers.gradleProperty("reconEmulator").isPresent) {
+                abiFilters.clear()
+                abiFilters += "x86_64"
+            }
         }
     }
 
@@ -48,6 +59,10 @@ android {
             isJniDebuggable = true
         }
         release {
+            // The published APK. Debuggable builds run Compose and the frame
+            // loop several times slower, so the debug type is not shipped.
+            // It keeps the local debug key: there is no store release.
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -93,4 +108,25 @@ dependencies {
     implementation(libs.arcore)
 
     debugImplementation(libs.androidx.ui.tooling)
+    testImplementation(libs.junit)
+}
+
+// Gradle 8 writes UTF-8 worker argument files but the Windows Java launcher
+// reads the native code page. Keep non-ASCII paths in URI form for JVM tests
+// without changing the UTF-8 encoding required by CMake/Ninja.
+if (File.separatorChar == '\\' && projectDir.path.any { it.code > 127 }) {
+    tasks.withType<Test>().configureEach {
+        val launcherClasspath = objects.fileCollection()
+        doFirst {
+            val paths = classpath.files.joinToString(" ") { it.toURI().toASCIIString() }
+            val manifest = Manifest().apply {
+                mainAttributes.putValue("Manifest-Version", "1.0")
+                mainAttributes.putValue("Class-Path", paths)
+            }
+            val jar = File.createTempFile("recon-test-classpath-", ".jar")
+            jar.deleteOnExit()
+            JarOutputStream(jar.outputStream(), manifest).close()
+            classpath = launcherClasspath.from(jar)
+        }
+    }
 }

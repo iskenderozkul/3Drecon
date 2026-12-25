@@ -1,0 +1,263 @@
+// Real-time scan benchmark: walks a synthetic furnished room through the whole
+// engine at camera rate and reports how fast and how accurately it fills in.
+// Build for arm64 with tools/native-bench.sh so the production Tango core runs.
+//   scan_benchmark [seconds] [walk speed scale] [classic]
+#include "core/engine.h"
+#ifndef RECON_NO_FAST_CORE
+#include "mesh/model_bounds.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+using namespace std::chrono;
+using recon::Engine;
+using recon::Vec3;
+
+namespace {
+
+constexpr int kW = 160, kH = 90;
+constexpr float kF = 118.f, kCx = 79.5f, kCy = 44.5f;
+constexpr int kCw = 640, kCh = 480;
+
+struct Box { Vec3 lo, hi; };
+// World: Y up, metres. The room is hit from inside, the furniture from outside.
+const Box kRoom{{-2.5f, 0.f, -2.0f}, {2.5f, 2.6f, 2.0f}};
+const Box kFurniture[] = {
+    {{-2.4f, 0.f, -0.9f}, {-1.6f, 0.80f, 0.9f}},   // sofa
+    {{-0.5f, 0.f, 1.3f}, {0.8f, 0.75f, 1.95f}},    // desk
+    {{0.0f, 0.75f, 1.6f}, {0.5f, 1.10f, 1.7f}},    // monitor
+    {{2.0f, 0.f, -1.6f}, {2.45f, 1.9f, -0.6f}},    // wardrobe
+    {{-0.3f, 0.f, -1.9f}, {0.7f, 0.45f, -1.5f}},   // bench
+};
+
+float hitBox(const Box& b, const Vec3& o, const Vec3& d, bool inside) {
+    float t0 = -1e9f, t1 = 1e9f;
+    const float oo[3] = {o.x, o.y, o.z}, dd[3] = {d.x, d.y, d.z};
+    const float lo[3] = {b.lo.x, b.lo.y, b.lo.z}, hi[3] = {b.hi.x, b.hi.y, b.hi.z};
+    for (int i = 0; i < 3; ++i) {
+        const float s = std::fabs(dd[i]) < 1e-7f ? 1e-7f : dd[i];
+        float a = (lo[i] - oo[i]) / s, c = (hi[i] - oo[i]) / s;
+        if (a > c) std::swap(a, c);
+        t0 = std::max(t0, a);
+        t1 = std::min(t1, c);
+    }
+    if (t0 > t1) return -1.f;
+    return inside ? t1 : (t0 > 0.f ? t0 : -1.f);
+}
+
+float cast(const Vec3& o, const Vec3& d) {
+    float best = hitBox(kRoom, o, d, true);
+    for (const Box& b : kFurniture) {
+        const float t = hitBox(b, o, d, false);
+        if (t > 0.f && t < best) best = t;
+    }
+    return best;
+}
+
+float boxDistance(const Box& b, const Vec3& p) {
+    const float cx = (b.lo.x + b.hi.x) / 2, cy = (b.lo.y + b.hi.y) / 2, cz = (b.lo.z + b.hi.z) / 2;
+    const float qx = std::fabs(p.x - cx) - (b.hi.x - b.lo.x) / 2;
+    const float qy = std::fabs(p.y - cy) - (b.hi.y - b.lo.y) / 2;
+    const float qz = std::fabs(p.z - cz) - (b.hi.z - b.lo.z) / 2;
+    const float ax = std::max(qx, 0.f), ay = std::max(qy, 0.f), az = std::max(qz, 0.f);
+    return std::fabs(std::sqrt(ax * ax + ay * ay + az * az) +
+                     std::min(std::max(qx, std::max(qy, qz)), 0.f));
+}
+
+float surfaceDistance(const Vec3& p) {
+    float best = boxDistance(kRoom, p);
+    for (const Box& b : kFurniture) best = std::min(best, boxDistance(b, p));
+    return best;
+}
+
+thread_local uint32_t rng = 12345;
+float rnd() { rng = rng * 1664525u + 1013904223u; return static_cast<float>(rng >> 8) / 16777216.f; }
+float gauss() { return (rnd() + rnd() + rnd() + rnd() - 2.f) * 1.7f; }
+
+// Low-frequency "texture" of the world: ARCore's raw depth is only confident on
+// textured parts, so plain wall regions carry no confident raw sample.
+float texture(const Vec3& p) {
+    return std::sin(p.x * 5.1f + p.y * 3.7f) * std::sin(p.z * 4.3f - p.y * 5.9f) +
+           0.5f * std::sin(p.x * 23.f + p.z * 19.f + p.y * 29.f);
+}
+
+struct Depth { std::vector<uint16_t> raw, smooth; std::vector<uint8_t> conf; };
+struct Pose { float q[4]; Vec3 t; };
+
+Pose poseAt(float s) {
+    Pose p;
+    p.t = Vec3(0.55f * std::sin(s * 0.45f), 1.45f + 0.05f * std::sin(s * 2.f),
+               0.45f * std::cos(s * 0.35f));
+    const float yaw = s * 0.42f, pitch = 0.38f * std::sin(s * 0.9f) - 0.12f;
+    const float cy = std::cos(yaw / 2), sy = std::sin(yaw / 2);
+    const float cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+    p.q[0] = cy * sp; p.q[1] = sy * cp; p.q[2] = -sy * sp; p.q[3] = cy * cp;
+    return p;
+}
+
+using Cell = std::tuple<int, int, int>;
+Cell cellOf(float x, float y, float z) {
+    return {static_cast<int>(std::floor(x * 10)), static_cast<int>(std::floor(y * 10)),
+            static_cast<int>(std::floor(z * 10))};
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const float seconds = argc > 1 ? std::strtof(argv[1], nullptr) : 12.f;
+    const float speed = argc > 2 ? std::strtof(argv[2], nullptr) : 1.f;
+    const int frames = static_cast<int>(seconds * 30.f);
+
+    // Depth is precomputed so ray casting never steals time from the engine.
+    std::vector<Depth> depth(frames / 2 + 1);
+    std::set<Cell> visible;
+    std::mutex visibleMutex;
+    auto simulate = [&](size_t i) {
+        std::set<Cell> seen;
+        rng = 12345u + static_cast<uint32_t>(i) * 7919u;
+        const Pose p = poseAt(static_cast<float>(i) / 15.f * speed);
+        const recon::Mat3 r = recon::matFromQuat(p.q[0], p.q[1], p.q[2], p.q[3]);
+        Depth& d = depth[i];
+        d.raw.resize(kW * kH); d.smooth.resize(kW * kH); d.conf.resize(kW * kH);
+        std::vector<float> z(kW * kH);
+        for (int v = 0; v < kH; ++v) for (int u = 0; u < kW; ++u) {
+            const Vec3 ray = recon::rotate(r, Vec3((u - kCx) / kF, -(v - kCy) / kF, -1.f));
+            const float t = cast(p.t, ray);
+            const int k = v * kW + u;
+            z[k] = t;
+            const Vec3 hit = p.t + ray * t;
+            if (u % 3 == 0 && v % 3 == 0 && t < 5.f) seen.insert(cellOf(hit.x, hit.y, hit.z));
+            const float sigma = 0.006f + 0.004f * t * t;
+            d.raw[k] = static_cast<uint16_t>(std::max(0.f, t + gauss() * sigma) * 1000.f);
+            d.conf[k] = texture(hit) > -0.05f ? 220 : 60;
+        }
+        // Smoothed depth: dense, low noise, but it blends across depth steps.
+        const float wave = 0.004f * std::sin(static_cast<float>(i) * 0.7f);
+        for (int v = 0; v < kH; ++v) for (int u = 0; u < kW; ++u) {
+            float sum = 0.f; int n = 0;
+            for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+                const int x = u + dx, y = v + dy;
+                if (x < 0 || y < 0 || x >= kW || y >= kH) continue;
+                sum += z[y * kW + x]; ++n;
+            }
+            d.smooth[v * kW + u] = static_cast<uint16_t>((sum / n + wave) * 1000.f);
+        }
+        std::lock_guard<std::mutex> lock(visibleMutex);
+        visible.insert(seen.begin(), seen.end());
+    };
+    {
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> threads;
+        for (int k = 0; k < 4; ++k) threads.emplace_back([&] {
+            for (size_t i; (i = next.fetch_add(1)) < depth.size();) simulate(i);
+        });
+        for (std::thread& t : threads) t.join();
+    }
+
+    Engine engine;
+#ifndef RECON_NO_FAST_CORE
+    engine.setClassicCore(argc > 3);
+#endif
+    engine.setScanning(true);
+    recon::FrameInput proto;
+    proto.width = kCw; proto.height = kCh;
+    proto.K = {472.f, 472.f, 319.5f, 239.5f, kCw, kCh};
+    proto.y.assign(kCw * kCh, 128);
+    proto.u.assign(kCw * kCh / 4, 120);
+    proto.v.assign(kCw * kCh / 4, 135);
+    proto.Kdepth = {kF, kF, kCx, kCy, kW, kH};
+    proto.tracking = proto.depthApiActive = true;
+
+    auto coverage = [&] {
+        const auto mesh = engine.mesh();
+        if (!mesh || visible.empty()) return 0.0;
+        std::set<Cell> got;
+        for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
+            const auto &a = mesh->vertices[mesh->indices[i]], &b = mesh->vertices[mesh->indices[i + 1]],
+                       &c = mesh->vertices[mesh->indices[i + 2]];
+            got.insert(cellOf((a.px + b.px + c.px) / 3, (a.py + b.py + c.py) / 3, (a.pz + b.pz + c.pz) / 3));
+        }
+        size_t hit = 0;
+        for (const Cell& c : visible) {
+            bool found = false;
+            for (int k = 0; k < 27 && !found; ++k)
+                found = got.count({std::get<0>(c) + k % 3 - 1, std::get<1>(c) + k / 3 % 3 - 1,
+                                   std::get<2>(c) + k / 9 - 1}) > 0;
+            hit += found;
+        }
+        return 100.0 * static_cast<double>(hit) / static_cast<double>(visible.size());
+    };
+
+    const auto start = steady_clock::now();
+    std::string lastDense, quality;
+    auto drain = [&] {
+        const std::string text = engine.drainDiagnostics();
+        size_t at = 0;
+        while (at < text.size()) {
+            const size_t end = text.find('\n', at);
+            const std::string line = text.substr(at, end - at);
+            if (line.rfind("dense", 0) == 0) lastDense = line;
+            else if (line.rfind("meshq", 0) == 0) quality = line;
+            else std::printf("  %s\n", line.c_str());
+            if (end == std::string::npos) break;
+            at = end + 1;
+        }
+    };
+    for (int i = 0; i < frames; ++i) {
+        std::this_thread::sleep_until(start + microseconds(33333LL * i));
+        recon::FrameInput f = proto;
+        // The depth map belongs to the even frame, as ARCore repeats each one.
+        const Pose p = poseAt(static_cast<float>(i / 2) / 15.f * speed);
+        f.qx = p.q[0]; f.qy = p.q[1]; f.qz = p.q[2]; f.qw = p.q[3];
+        f.tx = p.t.x; f.ty = p.t.y; f.tz = p.t.z;
+        f.timestampNs = 1000000000LL + i * 33333333LL;
+        f.depthTimestampNs = 1000000000LL + (i / 2) * 2 * 33333333LL;
+        const Depth& d = depth[i / 2];
+        f.depthMm = d.raw; f.smoothDepthMm = d.smooth; f.confidence = d.conf;
+        f.depthWidth = f.smoothWidth = f.confidenceWidth = kW;
+        f.depthHeight = f.smoothHeight = f.confidenceHeight = kH;
+        engine.submitFrame(std::move(f));
+        if (i % 90 == 89) {
+            drain();
+            std::printf("t=%2ds fused=%d ms=%.0f tris=%d\n", (i + 1) / 30, engine.keyframeCount(),
+                        engine.processMs(), engine.triangleCount());
+        }
+    }
+    drain();
+    std::printf("%s\n%s\n", lastDense.c_str(), quality.c_str());
+    const auto mesh = engine.mesh();
+    std::vector<float> err;
+    for (const auto& v : mesh->vertices) err.push_back(surfaceDistance(Vec3(v.px, v.py, v.pz)));
+    std::sort(err.begin(), err.end());
+    if (!err.empty()) {
+        size_t bad = 0;
+        for (float e : err) bad += e > 0.06f;
+        std::printf("RESULT fused=%d/%d coverage=%.1f%% err_med=%.1fmm err_p95=%.1fmm "
+                    "floating=%.2f%% tris=%zu\n",
+                    engine.keyframeCount(), frames / 2, coverage(), err[err.size() / 2] * 1000.f,
+                    err[err.size() * 95 / 100] * 1000.f, 100.0 * bad / err.size(),
+                    mesh->indices.size() / 3);
+    }
+#ifndef RECON_NO_FAST_CORE
+    recon::ModelBounds size;
+    if (recon::measureModel(*mesh, size)) {
+        std::printf("size %.2f x %.2f x %.2f m (true 5.00 x 4.00 x 2.60)\n", size.width, size.depth,
+                    size.height);
+    }
+#endif
+    const auto exportStart = steady_clock::now();
+    const bool ok = engine.exportMesh("bench.ply", "PLY");
+    std::printf("export ok=%d ms=%lld\n", ok,
+                static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - exportStart).count()));
+    return ok ? 0 : 1;
+}

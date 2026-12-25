@@ -29,7 +29,7 @@ public:
                 const float* backgroundUv, int width, int height, int mode,
                 const float* anchorPositions, int anchorCount,
                 const std::shared_ptr<const MeshData>& mesh,
-                const std::shared_ptr<const MeshData>& dynamicMesh);
+                const std::shared_ptr<const MeshData>& dynamicMesh, bool cullBackFaces);
 
 private:
     GLuint compileShader(GLenum type, const char* source);

@@ -15,6 +15,7 @@
 
 #include "core/frame.h"
 #include "core/keyframe_manager.h"
+#include "fusion/fast_fusion.h"
 #include "mesh/mesher.h"
 #include "mvs/refine.h"
 #include "mvs/stereo.h"
@@ -50,6 +51,14 @@ public:
     // Clears keyframes, TSDF and mesh on the worker thread.
     void reset();
 
+    // false (default): FastFusion. true: the Tango 3DR core. The switch clears
+    // the scan, because the two volumes cannot be merged.
+    void setClassicCore(bool classic);
+
+    // The worker keeps the old volume exportable until the user starts a new scan.
+    enum class Interruption { None, Relocalized, TangoFailure };
+    Interruption interruption() const { return interruption_.load(); }
+
     std::shared_ptr<const MeshData> mesh() const;
     // Moving surfaces (people, animals, vehicles) are kept out of the static
     // volume and published as their own short-lived mesh, so they are visible
@@ -70,6 +79,9 @@ public:
     int blockCount() const { return blockCount_.load(); }
     int triangleCount() const;
     int vertexCount() const;
+    bool fastCoreActive() const { return fastActive_.load(); }
+    // The volume reached its memory limit; new areas are no longer added.
+    bool volumeFull() const { return fastActive_.load() && fast_.full(); }
     // 0 = none yet, 1 = ARCore Depth API, 2 = on-device MVS fallback.
     int depthSource() const { return depthSource_.load(); }
     // Stage the worker is in right now. A frozen scan leaves this at the phase
@@ -90,7 +102,10 @@ private:
     bool processLegacyDepthFrame(const FrameInput& frame);
     // Sparse fallback: keyframe selection + MVS + refinement.
     bool processMvsFrame(const FrameInput& frame);
-    void performReset();
+    // freshProfile=true re-arms the close-range profile vote (user reset).
+    // false keeps the active volumetric profile (automatic relocalisation
+    // reset), so a macro scan does not silently fall back to 3 cm voxels.
+    void performReset(bool freshProfile = true);
     // Packs the depth grid as a keyframe: depth-resolution pose, depth-grid
     // intrinsics and colour sampled through the measured CPU-image affine.
     void buildDepthKeyframe(const FrameInput& frame, Keyframe& kf) const;
@@ -105,6 +120,16 @@ private:
     // room/street rules when the vote is consistent for a moment. No
     // user-facing setting.
     void sampleScene(const DepthResult& depth, float meanLuma);
+    // Chooses the volumetric profile once, from the first ~20 usable depth
+    // frames. A small object held 20-80 cm away needs 1.5 cm voxels; the
+    // default 3 cm grid turns it into a blob. The switch happens before real
+    // geometry exists (applyProfile rebuilds the core), so nothing is lost.
+    void maybeSelectProfile(const DepthResult& depth);
+    // Adds smoothed-depth samples on plain surfaces where raw depth has no
+    // confident sample but confident neighbours vouch for the surface.
+    int fillSupportedSurface(const std::vector<float>& confident,
+                             const std::vector<float>& smooth, DepthResult& depth) const;
+    bool fuseFast(const FrameInput& frame, float startSeconds, float prepMs, float fuseMs);
     // Per-pixel temporal fusion. The previous fused surface is warped into the
     // current camera and blended with the measurement through a Kalman step:
     // standing still averages many frames into one smooth surface, and the
@@ -115,9 +140,9 @@ private:
     // repeated smoothing cannot slowly melt detail away.
     int fuseDepth(const FrameInput& frame, const DepthResult& measured,
                   std::vector<uint8_t>& mask);
-    // Builds the reconstruction feed from the filter state: colour-guided hole
-    // fill and an edge-preserving smooth, then resampling to half resolution
-    // when the fusion step is the frame bottleneck.
+    // Builds the reconstruction feed from the filter state: measured pixels
+    // only (held predictions and synthesised hole fills are stripped), an
+    // edge-preserving smooth, then conversion to the millimetre grid.
     void buildFusionFeed(const FrameInput& frame);
     float meanLuma(const FrameInput& frame) const;
     // Builds the transient mesh for the pixels masked as moving.
@@ -145,7 +170,14 @@ private:
     VoxelHash hash_{0.02f, 20000};
     TSDFIntegrator integrator_{3};
     MeshBuilder mesher_;
-    // Production depth path: Tango 3DR's projective TSDF + marching cubes.
+    // Production depth path.
+    FastFusion fast_;
+    std::vector<float> fastDepth_;
+    bool classicCore_ = false;
+    std::atomic<bool> classicRequested_{false};
+    std::atomic<bool> fastActive_{false};
+    float lastSupportedShare_ = 0.f;
+    // Optional "classic" depth path: Tango 3DR's TSDF + marching cubes.
     // The members above are the fallback (or the MVS path) and stay compiled so
     // a device where the library cannot load still reconstructs something.
     TangoRecon tango_;
@@ -177,6 +209,15 @@ private:
     // whose lag would place them more than a few centimetres away.
     float lastSpeed_ = 0.f;
 
+    // Close-range (macro) profile decision. Tango 3DR is created with a fixed
+    // voxel size and depth window; 3 cm voxels cannot resolve a mug or a leaf
+    // held half a metre away. The median depth of the first frames decides
+    // once whether to rebuild the (still nearly empty) volume at 1.5 cm.
+    static constexpr int kProfileWarmupFrames = 20;
+    bool profileDecided_ = false;
+    bool macroProfile_ = false;
+    std::vector<float> profileMedianSamples_;
+
     DepthResult depth_;
     // Fused grid (metres) and its uncertainty. fusedAge_ counts how many frames
     // a pixel is running on prediction alone, so a hole is held only briefly.
@@ -187,12 +228,20 @@ private:
     std::vector<float> predDepth_;
     std::vector<float> predVar_;
     std::vector<uint8_t> predValid_;
+    // Whether the warped prior at this pixel came from an actual measurement
+    // (fusedAge_ == 0) rather than a held prediction. A held value must never
+    // be used as the Kalman prior for a new measurement: the blend then keeps
+    // a thin shell of invented depth offset from the real surface, which is
+    // exactly the double layer seen over tables and floors.
+    std::vector<uint8_t> predMeasured_;
     Intrinsics fusionK_;
     // Smoothed copy handed to the reconstruction (metres).
     std::vector<float> feedDepth_;
     // Shares of the last feed: pixels that were held predictions (excluded),
-    // pixels synthesised by the colour-guided fill, and pixels snapped to a
-    // local plane. Logged because a high synth share explains air geometry.
+    // holes the colour-guided fill could close (counted but deliberately not
+    // fed to the volume, because an invented pixel is the phantom surface),
+    // and pixels snapped to a local plane. Logged so a high suppression share
+    // explains visible holes or air geometry.
     float lastFeedHeld_ = 0.f;
     float lastFeedFill_ = 0.f;
     float lastFeedPlane_ = 0.f;
@@ -246,6 +295,9 @@ private:
     float lastCarveSeconds_ = 0.f;
     float lastExtractSeconds_ = 0.f;
     float lastDiagSeconds_ = 0.f;
+    // Separate, slower cadence for the mesh-quality summary: it walks a sample
+    // of the published mesh, so it must not run every diag tick.
+    float lastQualitySeconds_ = 0.f;
     Vec3 lastCarvePosition_{0.f, 0.f, 0.f};
     bool hasCarvePosition_ = false;
 
@@ -261,18 +313,20 @@ private:
 
     std::thread worker_;
     std::mutex mutex_;
-    std::mutex exportMutex_;
-    std::shared_ptr<const MeshData> exportSnapshot_;
+    struct RemeshRequest {
+        std::shared_ptr<const MeshData> result;
+        bool done = false;
+    };
+    std::shared_ptr<RemeshRequest> pendingRemesh_;
     std::condition_variable cv_;
     std::condition_variable remeshCv_;
     bool running_ = true;
     bool hasPending_ = false;
     bool resetRequested_ = false;
-    bool remeshRequested_ = false;
-    bool remeshDone_ = false;
     FrameInput pending_;
 
     std::atomic<bool> scanning_{false};
+    std::atomic<Interruption> interruption_{Interruption::None};
     std::atomic<float> processMs_{0.f};
     std::atomic<float> fps_{0.f};
     std::atomic<int> keyframeCount_{0};

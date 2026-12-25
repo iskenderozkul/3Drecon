@@ -2,11 +2,14 @@
 #include <android/log.h>
 #include <jni.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
 #include "core/engine.h"
+#include "core/mesh_selftest.h"
 #include "gl/renderer.h"
+#include "mesh/model_bounds.h"
 
 #define LOG_TAG "ReconNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -253,9 +256,15 @@ jboolean nativeRender(JNIEnv* env, jobject, jlong handle, jint cameraTexture,
     }
 
     if (view && proj && bgUv) {
+        const bool viewer = mode == 4;
+        // The viewer shows a stopped scan too; only the AR overlay is hidden
+        // after an interruption, because it no longer lines up with the room.
+        const bool showMesh =
+            viewer || c->engine->interruption() == Engine::Interruption::None;
         c->renderer.render(view, proj, cameraTexture, bgUv, width, height, mode,
-                           anchors, anchorCount, c->engine->mesh(),
-                           c->engine->dynamicMesh());
+                           anchors, anchorCount, showMesh ? c->engine->mesh() : nullptr,
+                           showMesh && !viewer ? c->engine->dynamicMesh() : nullptr,
+                           viewer && c->engine->fastCoreActive());
     }
 
     if (anchors) env->ReleaseFloatArrayElements(anchorArr, anchors, JNI_ABORT);
@@ -276,12 +285,29 @@ void nativeGetStats(JNIEnv* env, jobject, jlong handle, jfloatArray floatsArr,
         env->SetFloatArrayRegion(floatsArr, 0, 2, values);
     }
     if (intsArr && env->GetArrayLength(intsArr) >= 7) {
-        const jint values[7] = {engine.keyframeCount(), engine.triangleCount(),
+        const jint values[9] = {engine.keyframeCount(), engine.triangleCount(),
                                 engine.vertexCount(), engine.blockCount(),
                                 engine.framesProcessed(), engine.depthSource(),
-                                engine.phase()};
-        env->SetIntArrayRegion(intsArr, 0, 7, values);
+                                engine.phase(), static_cast<jint>(engine.interruption()),
+                                engine.volumeFull() ? 1 : 0};
+        env->SetIntArrayRegion(intsArr, 0, std::min(9, env->GetArrayLength(intsArr)), values);
     }
+}
+
+void nativeSetClassicCore(JNIEnv*, jobject, jlong handle, jboolean classic) {
+    if (auto* c = ctx(handle)) c->engine->setClassicCore(classic == JNI_TRUE);
+}
+
+// out: centre xyz, width, depth, height, yaw.
+jboolean nativeModelBounds(JNIEnv* env, jobject, jlong handle, jfloatArray outArr) {
+    auto* c = ctx(handle);
+    if (!c || !outArr || env->GetArrayLength(outArr) < 7) return JNI_FALSE;
+    const auto mesh = c->engine->mesh();
+    recon::ModelBounds b;
+    if (!mesh || !recon::measureModel(*mesh, b)) return JNI_FALSE;
+    const jfloat values[7] = {b.center.x, b.center.y, b.center.z, b.width, b.depth, b.height, b.yaw};
+    env->SetFloatArrayRegion(outArr, 0, 7, values);
+    return JNI_TRUE;
 }
 
 void nativeSetScanning(JNIEnv*, jobject, jlong handle, jboolean scanning) {
@@ -345,6 +371,14 @@ jboolean nativeHasMesh(JNIEnv*, jobject, jlong handle) {
     return (mesh && !mesh->indices.empty()) ? JNI_TRUE : JNI_FALSE;
 }
 
+// Runs the deterministic synthetic-scene mesh self-test. Static on the Java
+// side: it creates its own reconstruction instances and needs no engine
+// handle, so it can run while a scan is live without touching the session.
+jstring nativeRunMeshSelfTest(JNIEnv* env, jobject) {
+    const std::string text = recon::runMeshSelfTest();
+    return env->NewStringUTF(text.c_str());
+}
+
 JNINativeMethod kMethods[] = {
     {"create", "()J", reinterpret_cast<void*>(nativeCreate)},
     {"destroy", "(J)V", reinterpret_cast<void*>(nativeDestroy)},
@@ -354,6 +388,8 @@ JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(nativeSubmitFrame)},
     {"render", "(JI[F[F[FIII[F)Z", reinterpret_cast<void*>(nativeRender)},
     {"getStats", "(J[F[I)V", reinterpret_cast<void*>(nativeGetStats)},
+    {"setClassicCore", "(JZ)V", reinterpret_cast<void*>(nativeSetClassicCore)},
+    {"modelBounds", "(J[F)Z", reinterpret_cast<void*>(nativeModelBounds)},
     {"setScanning", "(JZ)V", reinterpret_cast<void*>(nativeSetScanning)},
     {"getDiagnostics", "(J)Ljava/lang/String;",
      reinterpret_cast<void*>(nativeDrainDiagnostics)},
@@ -362,6 +398,8 @@ JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(nativeExportMesh)},
     {"depthPreview", "(J[I[I)V", reinterpret_cast<void*>(nativeDepthPreview)},
     {"hasMesh", "(J)Z", reinterpret_cast<void*>(nativeHasMesh)},
+    {"runMeshSelfTest", "()Ljava/lang/String;",
+     reinterpret_cast<void*>(nativeRunMeshSelfTest)},
 };
 
 }  // namespace

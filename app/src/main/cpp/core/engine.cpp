@@ -6,6 +6,7 @@
 #include <limits>
 #include <unordered_set>
 
+#include "core/mesh_selftest.h"
 #include "io/exporter.h"
 #include "mvs/census.h"
 
@@ -120,38 +121,44 @@ void Engine::reset() {
     cv_.notify_one();
 }
 
+void Engine::setClassicCore(bool classic) {
+    if (classicRequested_.exchange(classic) != classic) reset();
+}
+
 bool Engine::exportMesh(const std::string& path, const std::string& format) {
+    // A late result after a timeout belongs only to its original caller.
+    const auto request = std::make_shared<RemeshRequest>();
+    auto snapshot = mesh();
+    bool completed;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        remeshRequested_ = true;
-        remeshDone_ = false;
+        if (pendingRemesh_ || resetRequested_) return false;
+        pendingRemesh_ = request;
         cv_.notify_one();
-        // The worker owns the reconstruction state, so the full re-mesh has to
-        // happen there. If it cannot finish in time the live snapshot is still
-        // a valid (older) mesh, which beats handing the user no file at all.
-        remeshCv_.wait_for(lock, std::chrono::seconds(20), [this] { return remeshDone_; });
+        completed = remeshCv_.wait_for(lock, std::chrono::seconds(20),
+                                       [&] { return request->done; });
+        if (pendingRemesh_ == request) pendingRemesh_.reset();
     }
-    std::shared_ptr<const MeshData> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(exportMutex_);
-        snapshot = exportSnapshot_;
-        exportSnapshot_.reset();
+    if (completed && request->result && !request->result->indices.empty()) {
+        snapshot = std::move(request->result);
     }
-    if (!snapshot || snapshot->indices.empty()) snapshot = mesh();
     if (!snapshot || snapshot->indices.empty()) return false;
     return recon::exportMesh(*snapshot, path, format);
 }
 
 std::shared_ptr<const MeshData> Engine::mesh() const {
+    if (fastActive_.load()) return fast_.mesh();
     if (tangoActive_.load()) return tango_.mesh();
     return mesher_.snapshot();
 }
 
 int Engine::triangleCount() const {
+    if (fastActive_.load()) return fast_.triangleCount();
     return tangoActive_.load() ? tango_.triangleCount() : mesher_.triangleCount();
 }
 
 int Engine::vertexCount() const {
+    if (fastActive_.load()) return fast_.vertexCount();
     return tangoActive_.load() ? tango_.vertexCount() : mesher_.vertexCount();
 }
 
@@ -172,36 +179,43 @@ void Engine::workerLoop() {
     while (true) {
         FrameInput frame;
         bool doReset = false;
-        bool doRemesh = false;
+        std::shared_ptr<RemeshRequest> remesh;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] {
-                return !running_ || hasPending_ || resetRequested_ || remeshRequested_;
+                return !running_ || hasPending_ || resetRequested_ || pendingRemesh_;
             });
             if (!running_) break;
-            if (resetRequested_) {
+            if (pendingRemesh_) {
+                remesh = std::move(pendingRemesh_);
+            } else if (resetRequested_) {
                 resetRequested_ = false;
                 doReset = true;
-            }
-            if (remeshRequested_) {
-                remeshRequested_ = false;
-                doRemesh = true;
-            }
-            if (!doReset && !doRemesh) {
+            } else {
                 frame = std::move(pending_);
                 hasPending_ = false;
             }
         }
 
         if (doReset) {
-            performReset();
+            const auto reason = interruption();
+            performReset(reason == Interruption::None);
+            if (reason == Interruption::TangoFailure) tangoReady_ = false;
+            interruption_.store(Interruption::None);
             fpsWindowStart = nowSeconds();
             fpsWindowFrames = 0;
         }
-        if (doRemesh) {
+        if (remesh) {
             phase_.store(6);
             const float start = nowSeconds();
-            if (tangoActive_.load()) {
+            if (fastActive_.load()) {
+                remesh->result = fast_.buildFullMesh();
+                char line[128];
+                std::snprintf(line, sizeof(line), "remesh source=fast blocks=%d tris=%u ms=%.0f",
+                              fast_.blockCount(), remesh->result->triangleCount,
+                              static_cast<double>((nowSeconds() - start) * 1000.f));
+                pushDiag(line);
+            } else if (tangoActive_.load()) {
                 tango_.publish(true);
                 auto full = std::make_shared<MeshData>();
                 const bool ok = tango_.buildFullMesh(*full);
@@ -209,10 +223,7 @@ void Engine::workerLoop() {
                     const auto live = tango_.mesh();
                     if (live) *full = *live;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(exportMutex_);
-                    exportSnapshot_ = full;
-                }
+                remesh->result = full;
                 blockCount_.store(tango_.segmentCount());
                 float bx0 = 0.f, by0 = 0.f, bz0 = 0.f;
                 float bx1 = 0.f, by1 = 0.f, bz1 = 0.f;
@@ -245,10 +256,7 @@ void Engine::workerLoop() {
                 pendingDirty_.clear();
                 pendingSet_.clear();
                 blockCount_.store(static_cast<int>(hash_.size()));
-                {
-                    std::lock_guard<std::mutex> lock(exportMutex_);
-                    exportSnapshot_ = mesher_.snapshot();
-                }
+                remesh->result = mesher_.snapshot();
                 char line[128];
                 std::snprintf(line, sizeof(line), "remesh blocks=%d tris=%d ms=%.0f",
                               static_cast<int>(hash_.size()), mesher_.triangleCount(),
@@ -257,11 +265,11 @@ void Engine::workerLoop() {
             }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                remeshDone_ = true;
+                remesh->done = true;
             }
             remeshCv_.notify_all();
         }
-        if (doReset || doRemesh) {
+        if (doReset || remesh) {
             phase_.store(0);
             continue;
         }
@@ -287,15 +295,46 @@ void Engine::workerLoop() {
     }
 }
 
-void Engine::performReset() {
+void Engine::performReset(bool freshProfile) {
     keyframes_.clear();
     hash_.clear();
     mesher_.reset();
     // A reset is also how the user moves between a room and the street; the
-    // volumetric profile is fixed (reset() re-initialises it) and the scene
-    // vote only chooses how sparse samples are cleaned and how far depth is
-    // accepted.
-    tango_.reset();
+    // scene vote only chooses how sparse samples are cleaned and how far depth
+    // is accepted. The volumetric profile survives an automatic relocalisation
+    // reset (freshProfile=false) but is re-decided after a user reset, so the
+    // next scan may be a macro object instead of a room.
+    classicCore_ = classicRequested_.load();
+    fast_.reset(!freshProfile && macroProfile_ ? 0.0125f : 0.025f);
+    fastActive_.store(false);
+    if (!classicCore_) {
+        if (freshProfile) {
+            profileDecided_ = false;
+            macroProfile_ = false;
+            profileMedianSamples_.clear();
+        }
+    } else if (!tangoInitTried_) {
+        // First use of the classic core: processDepthFrame() creates it.
+        profileDecided_ = false;
+        macroProfile_ = false;
+        profileMedianSamples_.clear();
+    } else if (freshProfile) {
+        const bool wasMacro = tango_.resolution() < 0.02;
+        profileDecided_ = false;
+        macroProfile_ = false;
+        profileMedianSamples_.clear();
+        // Both branches must rebuild the core: reset() keeps the current
+        // profile, applyProfile() switches a macro volume back to the room
+        // defaults. applyProfile() would early-return for an unchanged profile
+        // and leave the old segments alive, so it is only used for the switch.
+        if (wasMacro) {
+            tango_.applyProfile(0.03, 6.0, 0.20);
+        } else {
+            tango_.reset();
+        }
+    } else {
+        tango_.reset();
+    }
     tangoReady_ = tango_.ready();
     tangoActive_.store(false);
     tangoFailStreak_ = 0;
@@ -319,13 +358,10 @@ void Engine::performReset() {
     predDepth_.clear();
     predVar_.clear();
     predValid_.clear();
+    predMeasured_.clear();
     feedDepthMm_.clear();
     feedW_ = 0;
     feedH_ = 0;
-    {
-        std::lock_guard<std::mutex> lock(exportMutex_);
-        exportSnapshot_.reset();
-    }
     pendingDirty_.clear();
     pendingSet_.clear();
     nextKeyframeId_ = 0;
@@ -421,6 +457,7 @@ void Engine::buildKeyframe(const FrameInput& frame, Keyframe& kf) const {
 }
 
 bool Engine::processFrame(const FrameInput& frame) {
+    if (interruption() != Interruption::None) return false;
     if (!frame.valid()) return false;
     if (!frame.tracking) return false;
 
@@ -447,11 +484,45 @@ bool Engine::processFrame(const FrameInput& frame) {
     // consecutive camera frames. Integrating that frame (and the one right
     // after it) pins a whole depth map at the wrong pose, so wait a few frames
     // for the pose to settle before fusing again.
-    if (frameDt > 0.0 && frameDt < 0.5 && frameJump / static_cast<float>(frameDt) > 2.5f) {
+    const float jumpSpeed = (frameDt > 1e-4 && frameDt < 0.5)
+                                ? frameJump / static_cast<float>(frameDt)
+                                : 0.f;
+    if (jumpSpeed > 2.5f) {
         stableFrames_ = 0;
-        char line[192];
+        // A normal fast hand motion is a few centimetres per frame, so the
+        // 2.5 m/s gate above already separates real motion from a pose jump.
+        // A jump of three quarters of a metre in one frame, however, is not
+        // motion at all: ARCore moved the world frame. Keeping the old volume
+        // then leaves the previous walls and the new walls in two coordinate
+        // systems, which is the overlapping double mesh reported after an
+        // anchor/tracking correction. There is no way to transform a Tango 3DR
+        // volume, so the only consistent state is a fresh volume in the new
+        // world frame.
+        constexpr float kRelocalisationJumpM = 0.75f;
+        const bool teleport = frameJump >= kRelocalisationJumpM;
+        if (teleport) {
+            // Do not fuse two world frames or destroy an unsaved volume. Even
+            // before the first mesh publication the worker may have fused data.
+            if (triangleCount() > 0 || hash_.size() > 0 ||
+                fast_.integratedFrames() > 0 ||
+                (tangoActive_.load() && tango_.integratedFrames() > 0)) {
+                interruption_.store(Interruption::Relocalized);
+                pushDiag("relocalisation=awaiting_user");
+                return false;
+            }
+            performReset(false);
+            // performReset() clears the frame history it inherits; restore the
+            // continuity record for the very next frame and let the pose settle
+            // for the same three frames as a normal jump.
+            prevFrameT_ = position;
+            prevFrameTs_ = frame.timestampNs;
+            hasPrevFrame_ = true;
+            stableFrames_ = 0;
+        }
+        char line[224];
         std::snprintf(line, sizeof(line),
-                      "kf=%d ts=%.3f skip=jump jump=%.2f dt=%.2f pos=%.2f,%.2f,%.2f", kfId, ts,
+                      "kf=%d ts=%.3f %s jump=%.2f dt=%.2f pos=%.2f,%.2f,%.2f", kfId, ts,
+                      teleport ? "relocalisation=volume_reset" : "skip=jump",
                       static_cast<double>(frameJump), frameDt, static_cast<double>(position.x),
                       static_cast<double>(position.y), static_cast<double>(position.z));
         pushDiag(line);
@@ -483,7 +554,7 @@ bool Engine::processFrame(const FrameInput& frame) {
 bool Engine::processMvsFrame(const FrameInput& frame) {
     // Once the Tango core owns the volume, stereo keyframes would feed a second
     // mesh that mesh() never exposes; skip them instead of blurring two worlds.
-    if (tangoActive_.load()) return false;
+    if (tangoActive_.load() || fastActive_.load()) return false;
 
     const Vec3 position{frame.tx, frame.ty, frame.tz};
     const double ts = static_cast<double>(frame.timestampNs) * 1e-9;
@@ -611,12 +682,12 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
     const float start = nowSeconds();
     const double ts = static_cast<double>(frame.timestampNs) * 1e-9;
 
-    if (!tangoInitTried_) {
+    if (classicCore_ && !tangoInitTried_) {
         tangoInitTried_ = true;
         tangoReady_ = tango_.init();
         if (!tangoReady_) pushDiag("t3dr=unavailable fallback=legacy");
     }
-    if (!tangoReady_) return processLegacyDepthFrame(frame);
+    if (classicCore_ && !tangoReady_) return processLegacyDepthFrame(frame);
 
     // A depth map that trails the camera by most of a second would be fused at
     // the wrong pose. Walking outdoors the lag matters much sooner: even a few
@@ -629,9 +700,19 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
         // Displacement alone misses rotation: turning the phone moves no more
         // than a few centimetres while the whole view sweeps, and a 700 ms old
         // map fused at the new pose is exactly the sheet seen in v2.3. Keep
-        // the tight wall-clock ceiling.
+        // the tight wall-clock ceiling. The displacement budget is tied to the
+        // active voxel size: 20 cm was six 3 cm voxels, so a lagged map could
+        // still be stamped as a second layer next to the real surface. Two and
+        // a half voxels keeps the ghost below the truncation band.
         const double displacement = std::max(0.0, depthLagMs) * 0.001 * lastSpeed_;
-        if (depthLagMs > 400.0 || displacement > 0.20) {
+        const double maxDisplacement = std::max(0.035, 2.5 * tango_.resolution());
+        // Between two depth updates ARCore reprojects the last map into the
+        // current camera, so an older timestamp does not mean a wrong pose. The
+        // displacement rule threw away valid maps exactly while the user walked
+        // at a normal pace; the fast core only drops a map that is really old.
+        const bool stale = classicCore_ ? depthLagMs > 400.0 || displacement > maxDisplacement
+                                        : depthLagMs > 400.0 || displacement > 0.35;
+        if (stale) {
             if (start - lastDiagSeconds_ >= 1.f) {
                 lastDiagSeconds_ = start;
                 char line[192];
@@ -692,6 +773,12 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
         return false;
     }
 
+    // Decide the voxel size once, while the volume is still nearly empty.
+    // applyProfile() rebuilds the Tango context, so doing this later would
+    // throw away the scan; after the warm-up the choice is final for the run.
+    maybeSelectProfile(depth_);
+    if (classicCore_ && !tangoReady_) return processLegacyDepthFrame(frame);
+
     // One warp serves both jobs: the Kalman blend uses the predicted surface
     // as its prior, and the same residual identifies surfaces that moved. The
     // fused grid is what the reconstruction sees, so isolated depth noise is
@@ -700,6 +787,8 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
     const int movingPixels = fuseDepth(frame, depth_, motionMask_);
     const float fuseMs =
         static_cast<float>((nowSecondsPrecise() - fuseStart) * 1000.0);
+    if (!classicCore_) return fuseFast(frame, start, prepMs, fuseMs);
+
     const double feedStart = nowSecondsPrecise();
     buildFusionFeed(frame);
     const float feedMs = static_cast<float>((nowSecondsPrecise() - feedStart) * 1000.0);
@@ -717,6 +806,11 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
     if (!tango_.integrate(frame, &feed)) {
         ++tangoFailStreak_;
         if (tangoFailStreak_ >= 30) {
+            if (tangoActive_.load() && tango_.triangleCount() > 0) {
+                interruption_.store(Interruption::TangoFailure);
+                pushDiag("t3dr=awaiting_user before fallback=legacy");
+                return false;
+            }
             // A library that keeps rejecting every frame would otherwise leave
             // the user with a live camera and no geometry at all.
             tangoReady_ = false;
@@ -849,6 +943,63 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
                       static_cast<double>(lastRelLength_),
                       static_cast<double>(lastRelAngle_));
         pushDiag(line);
+        if (start - lastQualitySeconds_ >= 4.f) {
+            lastQualitySeconds_ = start;
+            const auto snapshot = tango_.mesh();
+            if (snapshot) pushDiag(liveMeshQualityLine(*snapshot, "tango"));
+        }
+    }
+    return true;
+}
+
+bool Engine::fuseFast(const FrameInput& frame, float start, float prepMs, float fuseMs) {
+    phase_.store(4);
+    // Only what the sensor measured in this frame reaches the volume: held
+    // predictions and moving surfaces stay out.
+    const size_t count = fusedDepth_.size();
+    fastDepth_.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        const bool measured = fusedAge_[i] == 0 && !motionMask_[i];
+        fastDepth_[i] = measured ? fusedDepth_[i] : 0.f;
+    }
+    if (!fast_.integrate(frame, fastDepth_, fusionK_)) return false;
+    fastActive_.store(true);
+    depthSource_.store(1);
+    keyframeCount_.store(++nextKeyframeId_);
+    blockCount_.store(fast_.blockCount());
+    phase_.store(5);
+    buildDynamicMesh(frame, depth_, motionMask_);
+
+    if (start - lastExtractSeconds_ >= 0.20f) {
+        lastExtractSeconds_ = start;
+        updatePreview(depth_);
+    }
+    if (start - lastDiagSeconds_ >= 0.5f) {
+        lastDiagSeconds_ = start;
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "dense ts=%.3f src=fast dep=%dx%d valid=%.1f%% gate=%.0f%% cthr=%d "
+                      "smooth=%.0f%% support=%.0f%% dup=%d tris=%d blocks=%d full=%d ms=%.0f "
+                      "prep=%.1f fuse=%.1f int=%.1f mesh=%.1f pub=%.1f dyn=%d "
+                      "pos=%.2f,%.2f,%.2f lag=%.0f speed=%.2f wskip=%d",
+                      static_cast<double>(frame.timestampNs) * 1e-9, frame.depthWidth,
+                      frame.depthHeight, 100.0 * static_cast<double>(hrDepthValid_.load()),
+                      static_cast<double>(lastConfidenceReject_.load()),
+                      lastConfidenceThreshold_.load(), static_cast<double>(lastSmoothShare_),
+                      static_cast<double>(lastSupportedShare_), duplicateDepthSkips_,
+                      fast_.triangleCount(), fast_.blockCount(), fast_.full() ? 1 : 0,
+                      static_cast<double>(processMs_.load()), static_cast<double>(prepMs),
+                      static_cast<double>(fuseMs), static_cast<double>(fast_.integrateMs()),
+                      static_cast<double>(fast_.meshMs()), static_cast<double>(fast_.publishMs()),
+                      dynamicPixels_.load(), static_cast<double>(frame.tx),
+                      static_cast<double>(frame.ty), static_cast<double>(frame.tz),
+                      static_cast<double>(frame.timestampNs - frame.depthTimestampNs) * 1e-6,
+                      static_cast<double>(lastSpeed_), fuseWarpSkips_);
+        pushDiag(line);
+        if (start - lastQualitySeconds_ >= 4.f) {
+            lastQualitySeconds_ = start;
+            pushDiag(liveMeshQualityLine(*fast_.mesh(), "fast"));
+        }
     }
     return true;
 }
@@ -960,6 +1111,11 @@ bool Engine::processLegacyDepthFrame(const FrameInput& frame) {
                       static_cast<double>(kf.t.z), pendingDirty_.size(),
                       integrator_.carvedVoxels(), depthLagMs);
         pushDiag(line);
+        if (start - lastQualitySeconds_ >= 4.f) {
+            lastQualitySeconds_ = start;
+            const auto snapshot = mesher_.snapshot();
+            if (snapshot) pushDiag(liveMeshQualityLine(*snapshot, "legacy"));
+        }
     }
     return true;
 }
@@ -1053,6 +1209,11 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
     // low-confidence ramps through on sparse frames and the result was lumpy
     // surfaces, which is worse than a partially observed frame.
     constexpr uint8_t kMinConfidence = 128;
+    // Above ~4 m the sensor mostly returns extrapolated guesses: fusing them
+    // pinned floating geometry behind walls and in mid-air (the red squiggles in
+    // the screenshot). Those pixels need a high-confidence marker to survive.
+    constexpr float kFarRange = 4.0f;
+    constexpr uint8_t kFarConfidence = 192;
     const bool confidenceGate = frame.hasConfidence();
     const int gateFloor = static_cast<int>(static_cast<float>(count) * minValidFraction);
     int rawValid = 0;
@@ -1062,19 +1223,28 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
         if (mm == 0 || mm > maxMm) continue;
         ++rawValid;
         if (confidenceGate && frame.confidence[i] < kMinConfidence) continue;
-        src[i] = static_cast<float>(mm) * 0.001f;
+        const float z = static_cast<float>(mm) * 0.001f;
+        if (confidenceGate && z > kFarRange && frame.confidence[i] < kFarConfidence) {
+            // Extrapolated at long range: never fuse it.
+            continue;
+        }
+        src[i] = z;
         ++gatedValid;
     }
 
     if (confidenceGate && gatedValid < gateFloor && rawValid >= gateFloor) {
         // Too few confident pixels to build a surface. Using the unfiltered map
-        // for this frame is better than dropping it, but the strict gate stays
-        // in force for the next one.
+        // for this frame is better than dropping it, but the long-range extra-
+        // polated garbage stays out of this fallback too.
         gatedValid = 0;
         for (size_t i = 0; i < count; ++i) {
             const uint16_t mm = frame.depthMm[i];
             if (mm == 0 || mm > maxMm) continue;
-            src[i] = static_cast<float>(mm) * 0.001f;
+            const float z = static_cast<float>(mm) * 0.001f;
+            if (confidenceGate && z > kFarRange && frame.confidence[i] < kFarConfidence) {
+                continue;
+            }
+            src[i] = z;
             ++gatedValid;
         }
     }
@@ -1093,7 +1263,6 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
     int smoothTaken = 0;
     std::vector<float> smoothSrc;
     if (frame.hasSmoothDepth()) {
-        constexpr float kSmoothAgreeM = 0.09f;
         smoothSrc.assign(count, 0.f);
         for (size_t i = 0; i < count; ++i) {
             const uint16_t mm = frame.smoothDepthMm[i];
@@ -1101,7 +1270,14 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
             const float s = static_cast<float>(mm) * 0.001f;
             smoothSrc[i] = s;
             if (src[i] <= 0.f) continue;
-            if (std::fabs(s - src[i]) <= kSmoothAgreeM) {
+            // The fixed 9 cm agreement window was three 3 cm voxels: on a
+            // thin object or a table edge the smoothed map bridges the step,
+            // raw disagrees by less than the window, and the bridge is fused
+            // as a membrane between foreground and background. The window has
+            // to scale with range (ARCore noise does) and stay below the
+            // smallest real step the scan should preserve.
+            const float agreeTol = std::min(0.06f, std::max(0.03f, 0.02f * src[i]));
+            if (std::fabs(s - src[i]) <= agreeTol) {
                 src[i] = s;
                 ++smoothTaken;
             }
@@ -1197,33 +1373,46 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
             }
         }
     }
+    if (!classicCore_ && haveSmoothSrc) {
+        const int added = fillSupportedSurface(src, smoothSrc, depth);
+        valid += added;
+        lastSupportedShare_ = valid > 0 ? 100.f * static_cast<float>(added) /
+                                              static_cast<float>(valid)
+                                        : 0.f;
+    }
     // Outdoors a large share of samples are isolated speckles: sunlight and
     // glossy asphalt break the projected pattern and ARCore returns single
     // pixels that the 3x3 median cannot reject because they have no
-    // neighbourhood. Two valid 8-neighbours is enough to keep a real surface
-    // at this resolution; junk without support becomes a hole, not a sheet.
-    if (outdoor_) {
+    // neighbourhood. Past ~3 m indoors the same thing happens: the projected
+    // grid is coarser than the surface feature, and a lone-pixel sheet has
+    // almost no corroboration. Requiring two 8-neighbours separates a real
+    // surface from junk, so junk becomes a hole, not a sheet.
+    const float kFarSupportRange = 3.0f;
+    {
         std::vector<uint8_t> keep(count, 0);
-        for (int y = 0; y < dh; ++y) {
-            for (int x = 0; x < dw; ++x) {
-                const size_t q = static_cast<size_t>(y) * dw + x;
-                if (depth.depth[q] <= 0.f) continue;
-                int support = 0;
-                for (int dy = -1; dy <= 1 && support < 2; ++dy) {
-                    const int yy = y + dy;
-                    if (yy < 0 || yy >= dh) continue;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        const int xx = x + dx;
-                        if (xx < 0 || xx >= dw) continue;
-                        if (depth.depth[static_cast<size_t>(yy) * dw + xx] > 0.f) {
-                            ++support;
-                            if (support >= 2) break;
-                        }
+        for (size_t q = 0; q < count; ++q) {
+            const float z = depth.depth[q];
+            if (z <= 0.f) continue;
+            if (!outdoor_ && z <= kFarSupportRange) {
+                keep[q] = 1;
+                continue;
+            }
+            const int x = static_cast<int>(q % dw);
+            const int y = static_cast<int>(q / dw);
+            int support = 0;
+            for (int dy = -1; dy <= 1 && support < 2; ++dy) {
+                const int yy = y + dy;
+                if (yy < 0 || yy >= dh) continue;
+                for (int dx = -1; dx <= 1 && support < 2; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const int xx = x + dx;
+                    if (xx < 0 || xx >= dw) continue;
+                    if (depth.depth[static_cast<size_t>(yy) * dw + xx] > 0.f) {
+                        ++support;
                     }
                 }
-                if (support >= 2) keep[q] = 1;
             }
+            if (support >= 2) keep[q] = 1;
         }
         int kept = 0;
         for (size_t q = 0; q < count; ++q) {
@@ -1242,6 +1431,63 @@ bool Engine::prepareDepthGrid(const FrameInput& frame, DepthResult& depth,
                                  : 0.f;
     hrDepthValid_.store(static_cast<float>(valid) / static_cast<float>(count));
     return valid >= static_cast<int>(static_cast<float>(count) * minValidFraction);
+}
+
+int Engine::fillSupportedSurface(const std::vector<float>& confident,
+                                 const std::vector<float>& smooth, DepthResult& depth) const {
+    // ARCore is only confident on textured pixels, so a plain wall arrives as
+    // scattered islands and used to stay full of holes however long the user
+    // looked at it. The smoothed map does cover it. It is accepted when
+    //  - confident raw samples around the pixel agree with it,
+    //  - it is locally smooth and not steep, because the invented surface that
+    //    joins an object to the wall behind it is a steep ramp,
+    //  - it is close enough for motion stereo to mean something.
+    constexpr int kRadius = 6;
+    constexpr int kMinSupport = 14;
+    constexpr float kMaxRange = 4.0f;
+    const int w = depth.w, h = depth.h;
+    const size_t stride = static_cast<size_t>(w) + 1;
+    std::vector<int> agree(stride * (h + 1), 0), clash(stride * (h + 1), 0);
+    for (int y = 0; y < h; ++y) {
+        int a = 0, c = 0;
+        for (int x = 0; x < w; ++x) {
+            const size_t i = static_cast<size_t>(y) * w + x;
+            if (confident[i] > 0.f && smooth[i] > 0.f) {
+                const bool ok = std::fabs(confident[i] - smooth[i]) <= 0.02f + 0.015f * smooth[i];
+                a += ok;
+                c += !ok;
+            }
+            agree[(y + 1) * stride + x + 1] = agree[y * stride + x + 1] + a;
+            clash[(y + 1) * stride + x + 1] = clash[y * stride + x + 1] + c;
+        }
+    }
+    auto area = [&](const std::vector<int>& t, int x0, int y0, int x1, int y1) {
+        return t[y1 * stride + x1] - t[y0 * stride + x1] - t[y1 * stride + x0] + t[y0 * stride + x0];
+    };
+    int added = 0;
+    for (int y = 2; y < h - 2; ++y) {
+        for (int x = 2; x < w - 2; ++x) {
+            const size_t i = static_cast<size_t>(y) * w + x;
+            const float z = smooth[i];
+            if (depth.depth[i] > 0.f || z <= 0.f || z > kMaxRange) continue;
+            const float l = smooth[i - 2], r = smooth[i + 2];
+            const float u = smooth[i - 2 * w], d = smooth[i + 2 * w];
+            if (l <= 0.f || r <= 0.f || u <= 0.f || d <= 0.f) continue;
+            const float steep = 0.08f * z, bend = 0.012f + 0.008f * z;
+            if (std::fabs(r - l) > steep || std::fabs(d - u) > steep ||
+                std::fabs(l + r - 2.f * z) > bend || std::fabs(u + d - 2.f * z) > bend) {
+                continue;
+            }
+            const int x0 = std::max(0, x - kRadius), x1 = std::min(w, x + kRadius + 1);
+            const int y0 = std::max(0, y - kRadius), y1 = std::min(h, y + kRadius + 1);
+            const int support = area(agree, x0, y0, x1, y1);
+            if (support < kMinSupport || area(clash, x0, y0, x1, y1) * 3 > support) continue;
+            depth.depth[i] = z;
+            depth.confidence[i] = 0.5f;
+            ++added;
+        }
+    }
+    return added;
 }
 
 float Engine::meanLuma(const FrameInput& frame) const {
@@ -1352,6 +1598,59 @@ void Engine::sampleScene(const DepthResult& depth, float luma) {
     }
 }
 
+void Engine::maybeSelectProfile(const DepthResult& depth) {
+    if (profileDecided_) return;
+    const size_t count = depth.depth.size();
+    if (count == 0) return;
+
+    // A per-frame median from every eighth pixel is enough to separate "an
+    // object in my hand" from "a room". Subsampling keeps this off the hot
+    // path; the decision is made once, after ~20 usable frames.
+    std::vector<float> samples;
+    samples.reserve(count / 8 + 1);
+    for (size_t i = 0; i < count; i += 8) {
+        const float d = depth.depth[i];
+        if (d > 0.f) samples.push_back(d);
+    }
+    if (samples.size() < 64) return;
+    const size_t mid = samples.size() / 2;
+    std::nth_element(samples.begin(), samples.begin() + mid, samples.end());
+    profileMedianSamples_.push_back(samples[mid]);
+    if (static_cast<int>(profileMedianSamples_.size()) < kProfileWarmupFrames) return;
+
+    std::vector<float> sorted = profileMedianSamples_;
+    const size_t m = sorted.size() / 2;
+    std::nth_element(sorted.begin(), sorted.begin() + m, sorted.end());
+    const float median = sorted[m];
+    profileDecided_ = true;
+    profileMedianSamples_.clear();
+
+    // A hand-held object fills the depth map at 20-80 cm; a room or a street
+    // scan has a median of 2-4 m. 0.85 m sits between the two and will not
+    // fire while the phone is merely pointing at a nearby wall for a moment.
+    // min_depth 0.15 m lets a macro scan keep the closest part of the object.
+    if (median > 0.10f && median < 0.85f) {
+        macroProfile_ = true;
+        if (classicCore_) {
+            tango_.applyProfile(0.015, 3.0, 0.15);
+            tangoReady_ = tango_.ready();
+        } else {
+            fast_.reset(0.0125f);
+        }
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "profile=macro median=%.2f res=%s",
+                      static_cast<double>(median), classicCore_ ? "15mm" : "12.5mm");
+        pushDiag(line);
+    } else {
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "profile=room median=%.2f res=%s",
+                      static_cast<double>(median), classicCore_ ? "30mm" : "25mm");
+        pushDiag(line);
+    }
+}
+
 int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
                       std::vector<uint8_t>& mask) {
     const int w = measured.w;
@@ -1418,6 +1717,7 @@ int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
         predDepth_.assign(count, 0.f);
         predVar_.assign(count, 1.f);
         predValid_.assign(count, 0);
+        predMeasured_.assign(count, 0);
         lumaGrid_.assign(count, 0);
         motionScore_.assign(count, 0);
         prevDepthW_ = w;
@@ -1454,6 +1754,7 @@ int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
     const Intrinsics& kPrev = prevKdepth_;
 
     std::fill(predValid_.begin(), predValid_.end(), 0);
+    std::fill(predMeasured_.begin(), predMeasured_.end(), 0);
     // Pose/registration error grows with how far the camera moved; that error
     // is process noise, so the filter trusts the measurement more while the
     // user walks and averages harder while the phone is still.
@@ -1481,6 +1782,11 @@ int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
             predValid_[q] = 1;
             predDepth_[q] = zExpected;
             predVar_[q] = std::min(0.09f, fusedVar_[p] + qProcess);
+            // Age 0 is a real observation from the previous frame; anything
+            // older is a value the sensor had already dropped and the filter
+            // only carried forward. Keeping that distinction is what stops a
+            // held prediction from being blended into a fresh measurement.
+            predMeasured_[q] = fusedAge_[p] == 0 ? 1 : 0;
         }
         }
     }
@@ -1496,7 +1802,7 @@ int Engine::fuseDepth(const FrameInput& frame, const DepthResult& measured,
         if (z > 0.f) {
             const float s = measSigma(z);
             const float varM = s * s;
-            if (predValid_[i]) {
+            if (predValid_[i] && predMeasured_[i]) {
                 const float pred = predDepth_[i];
                 const float varP = predVar_[i];
                 const float diff = std::fabs(z - pred);
@@ -1779,12 +2085,14 @@ void Engine::buildFusionFeed(const FrameInput& frame) {
         }
     }
 
-    // One conservative joint-bilateral fill pass: a hole is closed only from
-    // neighbours with a similar colour and a consistent depth, so a doorway
-    // or a rim is not bridged. It used to run twice with a loose colour and
-    // depth tolerance; on a textured wall that was enough to grow a membrane
-    // across a hole, which then showed up in the volume as a surface in air.
+    // One conservative joint-bilateral fill evaluation: a hole would only be
+    // closed from neighbours with a similar colour and a consistent depth, so
+    // a doorway or a rim is not bridged. The resulting value is not fed to the
+    // reconstruction (see the suppression right after the loop); it is kept
+    // only as a quality signal. It used to run twice with a loose colour and
+    // depth tolerance, and every accepted pixel was a surface in mid-air.
     int filled = 0;
+    std::vector<uint8_t> synthesized(count, 0);
     {
         const std::vector<float> prev = feedDepth_;
         for (int y = 0; y < h; ++y) {
@@ -1826,10 +2134,25 @@ void Engine::buildFusionFeed(const FrameInput& frame) {
                     std::min(0.03f, std::max(0.012f, 0.015f * lo));
                 if (hi - lo > fillTol) continue;
                 feedDepth_[i] = sum / static_cast<float>(n);
+                synthesized[i] = 1;
                 ++filled;
             }
         }
     }
+
+    // A closed hole is a value no sensor returned in this frame. Feeding it to
+    // the Tango volume is how a glossy patch, a shadowed corner or a dropout
+    // on a table grew a surface in mid-air, and it was also the source of the
+    // thin "skin" over a hole that later carving could not remove. The fill
+    // still runs (the share is logged as an indicator of how much of the
+    // observation is missing), but invented depth is removed before both the
+    // smoothing neighbours and the millimetre feed see it: a real hole is
+    // better than a phantom surface. The same reasoning already zeroes held
+    // predictions above.
+    for (size_t i = 0; i < count; ++i) {
+        if (synthesized[i]) feedDepth_[i] = 0.f;
+    }
+
     lastFeedHeld_ = measured + held > 0
                         ? 100.f * static_cast<float>(held) /
                               static_cast<float>(measured + held)

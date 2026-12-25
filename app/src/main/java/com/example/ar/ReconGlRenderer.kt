@@ -8,6 +8,7 @@ import android.util.Log
 import com.example.recon.NativeRecon
 import com.example.recon.ReconAnchor
 import com.example.recon.RenderMode
+import com.example.recon.TrackingIssue
 import com.google.ar.core.Anchor
 import com.google.ar.core.Camera
 import com.google.ar.core.Coordinates2d
@@ -16,10 +17,16 @@ import com.google.ar.core.Frame
 import com.google.ar.core.Plane
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
+import com.google.ar.core.TrackingFailureReason
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.NotYetAvailableException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.sqrt
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
@@ -31,12 +38,31 @@ import javax.microedition.khronos.opengles.GL10
 class ReconGlRenderer : GLSurfaceView.Renderer {
 
     @Volatile var session: Session? = null
-    @Volatile var nativeHandle: Long = 0L
-        private set
+    @Volatile private var nativeSession: NativeSession? = null
+    val nativeHandle: Long get() = nativeSession?.handle ?: 0L
     @Volatile var tracking: Boolean = false
         private set
     // Set when the session was configured with Config.DepthMode.AUTOMATIC.
     @Volatile var depthApiEnabled: Boolean = false
+
+    @Volatile var trackingIssue: TrackingIssue = TrackingIssue.STARTING
+        private set
+    @Volatile var speed: Float = 0f
+        private set
+    @Volatile var turnRate: Float = 0f
+        private set
+
+    /** Replaces ARCore in debug builds; see SimulatedRoom in src/debug. */
+    interface FrameSource {
+        /** Submits one frame to [handle] and fills the camera matrices. */
+        fun next(handle: Long, scanning: Boolean, aspect: Float, view: FloatArray, projection: FloatArray)
+    }
+
+    @Volatile var simulatedSource: FrameSource? = null
+
+    @Volatile var viewerActive: Boolean = false
+    internal val orbit = OrbitCamera()
+    @Volatile private var classicCore = false
 
     @Volatile private var scanning = true
     @Volatile private var renderMode = RenderMode.AR_OVERLAY
@@ -82,6 +108,14 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     private val anchorRemoveQueue = ConcurrentLinkedQueue<Long>()
     private var anchorSeq = 0L
 
+    // Depth map that was handed to the engine last. ARCore repeats each one for
+    // two or three camera frames; copying those again only wastes GL time.
+    @Volatile private var submittedDepthNs = 0L
+    private var lastSubmitNs = 0L
+
+    private var previousPose: Pose? = null
+    private var previousPoseNs = 0L
+
     fun setScanning(value: Boolean) {
         scanning = value
         val handle = nativeHandle
@@ -102,7 +136,20 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         anchorRemoveQueue.add(id)
     }
 
+    fun setClassicCore(value: Boolean) {
+        classicCore = value
+        val handle = nativeHandle
+        if (handle != 0L) NativeRecon.setClassicCore(handle, value)
+    }
+
+    fun modelBounds(): FloatArray? {
+        val handle = nativeHandle
+        val out = FloatArray(7)
+        return if (handle != 0L && NativeRecon.modelBounds(handle, out)) out else null
+    }
+
     fun resetReconstruction() {
+        submittedDepthNs = 0L
         val handle = nativeHandle
         if (handle != 0L) NativeRecon.reset(handle)
     }
@@ -111,7 +158,7 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
 
     fun snapshotMetrics(): Pair<FloatArray, IntArray> {
         val floats = FloatArray(2)
-        val ints = IntArray(7)
+        val ints = IntArray(9)
         val handle = nativeHandle
         if (handle != 0L) NativeRecon.getStats(handle, floats, ints)
         return floats to ints
@@ -128,8 +175,7 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     }
 
     fun exportMesh(path: String, format: String): Boolean {
-        val handle = nativeHandle
-        return handle != 0L && NativeRecon.exportMesh(handle, path, format)
+        return nativeSession?.export { NativeRecon.exportMesh(it, path, format) } ?: false
     }
 
     fun hasGeometry(): Boolean {
@@ -138,22 +184,24 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     }
 
     fun release() {
-        val handle = nativeHandle
-        if (handle != 0L) {
-            NativeRecon.destroy(handle)
-            nativeHandle = 0L
-        }
+        val previous = nativeSession
+        nativeSession = null
+        previous?.release()
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         if (nativeHandle == 0L) {
-            nativeHandle = NativeRecon.create()
+            nativeSession = NativeSession(NativeRecon.create()) { handle ->
+                // Engine destruction joins its worker, which may still be remeshing.
+                Dispatchers.IO.asExecutor().execute { NativeRecon.destroy(handle) }
+            }
         }
         NativeRecon.glShutdown(nativeHandle)
         if (!NativeRecon.glInit(nativeHandle)) {
-            onError?.invoke("OpenGL 3.0 initialisation failed")
+            onError?.invoke("OpenGL ES 3.0 başlatılamadı")
         }
         NativeRecon.setScanning(nativeHandle, scanning)
+        if (classicCore) NativeRecon.setClassicCore(nativeHandle, true)
 
         cameraTextureId = createExternalTexture()
         textureBound = false
@@ -167,6 +215,14 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
 
     override fun onDrawFrame(gl: GL10?) {
         val handle = nativeHandle
+        val simulated = simulatedSource
+        if (handle != 0L && simulated != null) {
+            tracking = true
+            val aspect = viewportWidth.toFloat() / viewportHeight
+            simulated.next(handle, scanning && !viewerActive, aspect, viewMatrix, projectionMatrix)
+            if (viewerActive) drawModel(handle) else render(handle, 0, FloatArray(0))
+            return
+        }
         val activeSession = session
         if (handle == 0L || activeSession == null) {
             GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -187,31 +243,59 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         } catch (e: Exception) {
             Log.w(TAG, "ARCore update failed", e)
             tracking = false
+            if (viewerActive) drawModel(handle)
             return
         }
 
         val camera = frame.camera
         tracking = camera.trackingState == TrackingState.TRACKING
+        trackingIssue = issueOf(camera)
+        updateSpeed(camera, frame.timestamp)
         if (tracking) {
             processAnchorRequests(activeSession, camera, frame)
-            submitCameraFrame(frame, camera, handle)
+            if (scanning && !viewerActive) submitCameraFrame(frame, camera, handle)
         }
         updateAnchorSnapshot()
-        draw(frame, camera, handle)
+        // ARCore keeps running behind the viewer, so returning to the scan does
+        // not start with a lost position.
+        if (viewerActive) drawModel(handle) else draw(frame, camera, handle)
+    }
+
+    private fun issueOf(camera: Camera): TrackingIssue {
+        if (camera.trackingState == TrackingState.TRACKING) return TrackingIssue.NONE
+        return when (camera.trackingFailureReason) {
+            TrackingFailureReason.EXCESSIVE_MOTION -> TrackingIssue.TOO_FAST
+            TrackingFailureReason.INSUFFICIENT_LIGHT -> TrackingIssue.TOO_DARK
+            TrackingFailureReason.INSUFFICIENT_FEATURES -> TrackingIssue.NO_TEXTURE
+            TrackingFailureReason.CAMERA_UNAVAILABLE -> TrackingIssue.CAMERA_BUSY
+            else -> TrackingIssue.STARTING
+        }
+    }
+
+    private fun updateSpeed(camera: Camera, timestampNs: Long) {
+        val pose = camera.pose
+        val before = previousPose
+        val dt = (timestampNs - previousPoseNs) * 1e-9f
+        if (timestampNs == previousPoseNs) return
+        previousPose = if (tracking) pose else null
+        previousPoseNs = timestampNs
+        if (!tracking || before == null || dt <= 0f || dt > 0.5f) {
+            speed = 0f
+            turnRate = 0f
+            return
+        }
+        val dx = pose.tx() - before.tx()
+        val dy = pose.ty() - before.ty()
+        val dz = pose.tz() - before.tz()
+        val dot = abs(
+            pose.qx() * before.qx() + pose.qy() * before.qy() +
+                pose.qz() * before.qz() + pose.qw() * before.qw()
+        ).coerceAtMost(1f)
+        speed += 0.15f * (sqrt(dx * dx + dy * dy + dz * dz) / dt - speed)
+        turnRate += 0.15f * (2f * acos(dot) / dt - turnRate)
     }
 
     private fun submitCameraFrame(frame: Frame, camera: Camera, handle: Long) {
-        val image = try {
-            frame.acquireCameraImage()
-        } catch (e: NotYetAvailableException) {
-            return
-        } catch (e: Exception) {
-            // Resource exhaustion and camera hiccups also surface here; one
-            // skipped frame is better than taking the process down.
-            Log.w(TAG, "camera image unavailable", e)
-            return
-        }
-
         // ARCore depth is optional: acquisition throws until the Depth API has
         // warmed up, and devices without support never produce an image.
         //
@@ -224,22 +308,37 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         // authority at a real depth step. Without it the reconstruction
         // triangulates raw noise into the cloudy, lumpy surface of v2.6. It
         // remains the fallback when raw depth is not available at all.
-        var depthImage: Image? = null
-        var confidenceImage: Image? = null
-        var smoothDepthImage: Image? = null
-        if (depthApiEnabled) {
-            depthImage = runCatching { frame.acquireRawDepthImage16Bits() }.getOrNull()
-            confidenceImage = runCatching { frame.acquireRawDepthConfidenceImage() }.getOrNull()
-            smoothDepthImage = runCatching { frame.acquireDepthImage16Bits() }.getOrNull()
-            if (depthImage == null || confidenceImage == null) {
-                runCatching { depthImage?.close() }
-                runCatching { confidenceImage?.close() }
-                depthImage = smoothDepthImage
-                smoothDepthImage = null
-            }
+        val useDepth = depthApiEnabled
+        val raw = if (useDepth) runCatching { frame.acquireRawDepthImage16Bits() }.getOrNull() else null
+        val confidence = if (raw != null) {
+            runCatching { frame.acquireRawDepthConfidenceImage() }.getOrNull()
+        } else null
+        val smooth = if (useDepth) runCatching { frame.acquireDepthImage16Bits() }.getOrNull() else null
+        val depthNs = (if (raw != null && confidence != null) raw else smooth)?.timestamp ?: 0L
+        // Without a new depth map only a slow heartbeat is sent, so the engine
+        // can still report the gap in the session log.
+        val nothingNew = useDepth &&
+            (depthNs == submittedDepthNs || depthNs == 0L) &&
+            frame.timestamp - lastSubmitNs < 500_000_000L
+        val image = if (nothingNew) null else try {
+            frame.acquireCameraImage()
+        } catch (e: NotYetAvailableException) {
+            null
+        } catch (e: Exception) {
+            // Resource exhaustion and camera hiccups also surface here; one
+            // skipped frame is better than taking the process down.
+            Log.w(TAG, "camera image unavailable", e)
+            null
         }
-
-        try {
+        if (image == null) {
+            raw?.close()
+            confidence?.close()
+            smooth?.close()
+            return
+        }
+        submittedDepthNs = depthNs
+        lastSubmitNs = frame.timestamp
+        withFrameImages(image, raw, confidence, smooth) { depthImage, confidenceImage, smoothDepthImage ->
             if (image.width <= 1 || image.height <= 1) return
             val intrinsics = camera.imageIntrinsics
             val focal = intrinsics.focalLength
@@ -277,20 +376,13 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
                 dPlane?.buffer, dPlane?.rowStride ?: 0,
                 depthImage?.width ?: 0, depthImage?.height ?: 0,
                 depthImage?.timestamp ?: 0L,
-                depthApiEnabled,
+                useDepth,
                 cPlane?.buffer, cPlane?.rowStride ?: 0, cPlane?.pixelStride ?: 0,
                 confidenceImage?.width ?: 0, confidenceImage?.height ?: 0,
                 depthInfo,
                 sPlane?.buffer, sPlane?.rowStride ?: 0,
                 smoothDepthImage?.width ?: 0, smoothDepthImage?.height ?: 0
             )
-        } finally {
-            // A stale image that ARCore already reclaimed must not throw from
-            // the finally block; that exception would escape the GL thread.
-            runCatching { image.close() }
-            runCatching { depthImage?.close() }
-            runCatching { confidenceImage?.close() }
-            runCatching { smoothDepthImage?.close() }
         }
     }
 
@@ -418,7 +510,8 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         }
 
         camera.getViewMatrix(viewMatrix, 0)
-        camera.getProjectionMatrix(projectionMatrix, 0, 0.05f, 100f)
+        // The scan ends at 6 m; a tight range keeps the 16-bit depth buffer exact.
+        camera.getProjectionMatrix(projectionMatrix, 0, 0.1f, 40f)
 
         val anchorPositions = FloatArray(anchorSnapshot.size * 3)
         anchorSnapshot.forEachIndexed { index, anchor ->
@@ -427,16 +520,23 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
             anchorPositions[index * 3 + 2] = anchor.z
         }
 
+        render(handle, if (textureReady) cameraTextureId else 0, anchorPositions)
+    }
+
+    private fun drawModel(handle: Long) {
+        orbit.matrices(viewportWidth.toFloat() / viewportHeight, viewMatrix, projectionMatrix)
+        render(handle, 0, FloatArray(0), VIEWER_MODE)
+    }
+
+    private fun render(
+        handle: Long,
+        texture: Int,
+        anchorPositions: FloatArray,
+        mode: Int = renderMode.nativeId
+    ) {
         NativeRecon.render(
-            handle,
-            if (textureReady) cameraTextureId else 0,
-            viewMatrix,
-            projectionMatrix,
-            backgroundUv,
-            viewportWidth,
-            viewportHeight,
-            renderMode.nativeId,
-            anchorPositions
+            handle, texture, viewMatrix, projectionMatrix, backgroundUv,
+            viewportWidth, viewportHeight, mode, anchorPositions
         )
     }
 
@@ -450,7 +550,7 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
             val anchor = placeSurfaceAnchor(session, camera, frame)
             if (anchor != null) {
                 anchorSeq++
-                anchors.add(AnchorEntry(anchorSeq, anchor, "Anchor $anchorSeq"))
+                anchors.add(AnchorEntry(anchorSeq, anchor, "İşaret $anchorSeq"))
                 changed = true
             } else {
                 onAnchorFailure?.invoke(
@@ -524,6 +624,8 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
 
     companion object {
         private const val TAG = "ReconGL"
+        // Opaque model view in gl/renderer.cpp.
+        private const val VIEWER_MODE = 4
 
         private fun createExternalTexture(): Int {
             val ids = IntArray(1)

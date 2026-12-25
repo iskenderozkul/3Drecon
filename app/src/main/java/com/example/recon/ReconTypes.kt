@@ -7,13 +7,14 @@ import android.graphics.Bitmap
  * [nativeId] must stay in sync with GLRenderer::render in gl/renderer.cpp.
  */
 enum class RenderMode(val title: String, val nativeId: Int) {
-    AR_OVERLAY("AR", 0),
-    WIREFRAME("Wire", 1),
-    NORMALS("Normal", 2),
-    DEPTH_HEATMAP("Depth", 3);
-
-    fun next(): RenderMode = values()[(ordinal + 1) % values().size]
+    AR_OVERLAY("Kamera", 0),
+    WIREFRAME("Tel kafes", 1),
+    NORMALS("Yüzey yönü", 2),
+    DEPTH_HEATMAP("Mesafe", 3)
 }
+
+/** Size of the scanned model in metres, aligned to its walls. */
+data class ModelSize(val width: Float, val depth: Float, val height: Float)
 
 /** World-locked AR anchor as exposed to the UI. */
 data class ReconAnchor(
@@ -23,6 +24,9 @@ data class ReconAnchor(
     val y: Float,
     val z: Float
 )
+
+// Order matches Engine::Interruption in the native stats buffer.
+enum class ScanInterruption { NONE, RELOCALIZED, TANGO_FAILURE }
 
 /**
  * Live pipeline numbers pulled from the native engine. Everything here is
@@ -46,6 +50,12 @@ data class ReconMetrics(
     val phase: Int = 0,
     val tracking: Boolean = false,
     val scanning: Boolean = false,
+    val interruption: ScanInterruption = ScanInterruption.NONE,
+    val volumeFull: Boolean = false,
+    val trackingIssue: TrackingIssue = TrackingIssue.STARTING,
+    // Smoothed camera speed (m/s) and turn rate (rad/s).
+    val speed: Float = 0f,
+    val turnRate: Float = 0f,
     val depthPreview: Bitmap? = null,
     val confidencePreview: Bitmap? = null
 )

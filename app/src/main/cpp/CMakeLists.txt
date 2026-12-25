@@ -7,12 +7,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(recon SHARED
         core/engine.cpp
         core/keyframe_manager.cpp
+        fusion/fast_fusion.cpp
+        fusion/surface_assembler.cpp
+        core/mesh_selftest.cpp
         mvs/census.cpp
         mvs/refine.cpp
         mvs/stereo.cpp
         tsdf/voxel_hash.cpp
         tsdf/integrator.cpp
         mesh/mesher.cpp
+        mesh/model_bounds.cpp
         tango/tango_recon.cpp
         gl/renderer.cpp
         io/exporter.cpp

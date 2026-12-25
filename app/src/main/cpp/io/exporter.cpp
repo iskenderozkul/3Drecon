@@ -705,8 +705,7 @@ bool exportObj(const WeldedMesh& mesh, const std::string& path) {
     }
 
     const bool ok = std::ferror(f) == 0;
-    std::fclose(f);
-    return ok;
+    return std::fclose(f) == 0 && ok;
 }
 
 bool exportPly(const WeldedMesh& mesh, const std::string& path) {
@@ -744,8 +743,70 @@ bool exportPly(const WeldedMesh& mesh, const std::string& path) {
     }
 
     const bool ok = std::ferror(f) == 0;
-    std::fclose(f);
-    return ok;
+    return std::fclose(f) == 0 && ok;
+}
+
+// Binary glTF: one file with vertex colours that phones, Windows 3D Viewer and
+// Blender open directly, at about a third of the OBJ size.
+bool exportGlb(const WeldedMesh& mesh, const std::string& path) {
+    const size_t verts = mesh.vertexCount();
+    float lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) lo[k] = hi[k] = mesh.pos[static_cast<size_t>(k)];
+    for (size_t i = 0; i < mesh.pos.size(); ++i) {
+        lo[i % 3] = std::min(lo[i % 3], mesh.pos[i]);
+        hi[i % 3] = std::max(hi[i % 3], mesh.pos[i]);
+    }
+    // glTF vertex colours are linear; the camera delivers sRGB.
+    uint8_t linear[256];
+    for (int i = 0; i < 256; ++i) {
+        const float c = static_cast<float>(i) / 255.f;
+        const float l = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        linear[i] = static_cast<uint8_t>(l * 255.f + 0.5f);
+    }
+    std::vector<uint8_t> color(verts * 4, 255);
+    for (size_t i = 0; i < verts; ++i) {
+        for (size_t k = 0; k < 3; ++k) color[i * 4 + k] = linear[mesh.col[i * 3 + k]];
+    }
+    const size_t posBytes = verts * 12, colBytes = verts * 4, idxBytes = mesh.index.size() * 4;
+    const size_t binBytes = posBytes * 2 + colBytes + idxBytes;
+    char json[2048];
+    int length = std::snprintf(json, sizeof(json),
+        "{\"asset\":{\"version\":\"2.0\",\"generator\":\"3Drecon\"},\"scene\":0,"
+        "\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],"
+        "\"materials\":[{\"doubleSided\":true,\"pbrMetallicRoughness\":"
+        "{\"metallicFactor\":0,\"roughnessFactor\":1}}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},"
+        "\"indices\":3,\"material\":0}]}],"
+        "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":%zu,\"type\":\"VEC3\","
+        "\"min\":[%.5f,%.5f,%.5f],\"max\":[%.5f,%.5f,%.5f]},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":%zu,\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5121,\"normalized\":true,\"count\":%zu,\"type\":\"VEC4\"},"
+        "{\"bufferView\":3,\"componentType\":5125,\"count\":%zu,\"type\":\"SCALAR\"}],"
+        "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":%zu,\"target\":34962},"
+        "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+        "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+        "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34963}],"
+        "\"buffers\":[{\"byteLength\":%zu}]}",
+        verts, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], verts, verts, mesh.index.size(),
+        posBytes, posBytes, posBytes, posBytes * 2, colBytes, posBytes * 2 + colBytes, idxBytes,
+        binBytes);
+    if (length <= 0 || length + 4 > static_cast<int>(sizeof(json))) return false;
+    while (length % 4 != 0) json[length++] = ' ';
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const uint32_t header[5] = {0x46546C67u, 2u,
+                                static_cast<uint32_t>(12 + 8 + length + 8 + binBytes),
+                                static_cast<uint32_t>(length), 0x4E4F534Au};
+    const uint32_t chunk[2] = {static_cast<uint32_t>(binBytes), 0x004E4942u};
+    bool ok = std::fwrite(header, sizeof(header), 1, f) == 1;
+    ok = ok && std::fwrite(json, static_cast<size_t>(length), 1, f) == 1;
+    ok = ok && std::fwrite(chunk, sizeof(chunk), 1, f) == 1;
+    ok = ok && std::fwrite(mesh.pos.data(), posBytes, 1, f) == 1;
+    ok = ok && std::fwrite(mesh.nrm.data(), posBytes, 1, f) == 1;
+    ok = ok && std::fwrite(color.data(), colBytes, 1, f) == 1;
+    ok = ok && std::fwrite(mesh.index.data(), idxBytes, 1, f) == 1;
+    return std::fclose(f) == 0 && ok;
 }
 
 }  // namespace
@@ -755,6 +816,7 @@ bool exportMesh(const MeshData& mesh, const std::string& path,
     if (mesh.indices.empty()) return false;
     WeldedMesh welded = weldMesh(mesh);
     if (welded.index.empty()) return false;
+    if (format == "GLB" || format == "glb") return exportGlb(welded, path);
     if (format == "PLY" || format == "ply") return exportPly(welded, path);
     return exportObj(welded, path);
 }

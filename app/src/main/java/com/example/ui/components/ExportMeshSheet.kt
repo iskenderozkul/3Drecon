@@ -27,12 +27,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetState
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,24 +51,30 @@ import com.example.ui.theme.DarkSurfaceElevated
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportMeshSheet(
-    sheetState: SheetState,
     triangleCount: Int,
     vertexCount: Int,
     onDismiss: () -> Unit,
-    onExport: (String) -> File?
+    onExport: suspend (String) -> File?
 ) {
     val context = LocalContext.current
-    var selectedFormat by remember { mutableStateOf("OBJ") }
+    val scope = rememberCoroutineScope()
+    var exporting by remember { mutableStateOf(false) }
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || !exporting }
+    )
+    var selectedFormat by remember { mutableStateOf("GLB") }
     var exportedFile by remember { mutableStateOf<File?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!exporting) onDismiss() },
         sheetState = sheetState,
         containerColor = DarkSurface
     ) {
@@ -77,13 +85,13 @@ fun ExportMeshSheet(
                 .padding(horizontal = 24.dp, vertical = 16.dp)
         ) {
             Text(
-                text = "Mesh kaydet",
+                text = "Modeli kaydet",
                 color = TextPrimary,
                 fontSize = 18.sp,
                 style = MaterialTheme.typography.titleLarge
             )
             Text(
-                text = "$triangleCount üçgen · $vertexCount vertex",
+                text = "${"%,d".format(triangleCount)} üçgen · ${"%,d".format(vertexCount)} köşe",
                 color = TextSecondary,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(top = 4.dp)
@@ -96,17 +104,28 @@ fun ExportMeshSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 FormatCard(
-                    title = "Wavefront .OBJ",
-                    description = "Vertex, normal ve renk",
+                    title = "GLB",
+                    description = "Önerilen. Telefonda ve Windows'ta açılır",
+                    isSelected = selectedFormat == "GLB",
+                    enabled = !exporting,
+                    onClick = { selectedFormat = "GLB" },
+                    modifier = Modifier.weight(1f)
+                )
+
+                FormatCard(
+                    title = "OBJ",
+                    description = "Blender, MeshLab",
                     isSelected = selectedFormat == "OBJ",
+                    enabled = !exporting,
                     onClick = { selectedFormat = "OBJ" },
                     modifier = Modifier.weight(1f)
                 )
 
                 FormatCard(
-                    title = "Stanford .PLY",
-                    description = "Renkli ASCII mesh",
+                    title = "PLY",
+                    description = "Metin, renkli köşeler",
                     isSelected = selectedFormat == "PLY",
+                    enabled = !exporting,
                     onClick = { selectedFormat = "PLY" },
                     modifier = Modifier.weight(1f)
                 )
@@ -114,7 +133,7 @@ fun ExportMeshSheet(
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            if (exportedFile != null) {
+            exportedFile?.let { savedFile ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -138,13 +157,13 @@ fun ExportMeshSheet(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = exportedFile!!.name,
+                            text = savedFile.name,
                             color = TextSecondary,
-                            fontSize = 11.sp
+                            fontSize = 13.sp
                         )
                     }
                     Button(
-                        onClick = { shareFile(context, exportedFile!!) },
+                        onClick = { shareFile(context, savedFile) },
                         colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
                         shape = RoundedCornerShape(8.dp)
                     ) {
@@ -155,7 +174,7 @@ fun ExportMeshSheet(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Paylaş", color = Color.Black, fontSize = 12.sp)
+                        Text("Paylaş", color = Color.Black, fontSize = 13.sp)
                     }
                 }
                 Spacer(modifier = Modifier.height(16.dp))
@@ -165,19 +184,31 @@ fun ExportMeshSheet(
                 Text(
                     text = message,
                     color = com.example.ui.theme.RoseError,
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     modifier = Modifier.padding(bottom = 12.dp)
                 )
             }
 
             Button(
+                enabled = !exporting,
                 onClick = {
-                    val file = onExport(selectedFormat)
-                    exportedFile = file
-                    errorMessage = if (file == null) {
-                        "Henüz geometri yok — bir yüzey tarayıp tekrar dene."
-                    } else {
-                        null
+                    if (exporting) return@Button
+                    exporting = true
+                    errorMessage = null
+                    exportedFile = null
+                    scope.launch {
+                        try {
+                            exportedFile = onExport(selectedFormat)
+                            if (exportedFile == null) {
+                                errorMessage = if (triangleCount == 0) {
+                                    "Kaydedilebilir yüzey bulunamadı."
+                                } else {
+                                    "Dosya kaydedilemedi. Depolama alanını kontrol edip tekrar dene."
+                                }
+                            }
+                        } finally {
+                            exporting = false
+                        }
                     }
                 },
                 modifier = Modifier
@@ -190,21 +221,12 @@ fun ExportMeshSheet(
                 Icon(Icons.Default.Description, contentDescription = null, tint = Color.Black)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = ".$selectedFormat kaydet",
+                    text = if (exporting) "Kaydediliyor…" else "$selectedFormat olarak kaydet",
                     color = Color.Black,
                     fontSize = 14.sp,
                     style = MaterialTheme.typography.titleMedium
                 )
             }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(
-                text = "Test kaydı için ekranın altındaki TEST çubuğunu kullan: bitirince " +
-                    "log, mesh ve ekran görüntüsü tek zip olarak paylaşılır.",
-                color = TextSecondary,
-                fontSize = 11.sp,
-                lineHeight = 15.sp
-            )
 
             Spacer(modifier = Modifier.height(24.dp))
         }
@@ -216,6 +238,7 @@ private fun FormatCard(
     title: String,
     description: String,
     isSelected: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -223,7 +246,7 @@ private fun FormatCard(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .background(if (isSelected) CyanAccent.copy(alpha = 0.15f) else DarkSurfaceElevated)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(14.dp)
     ) {
         Column {
@@ -237,7 +260,7 @@ private fun FormatCard(
             Text(
                 text = description,
                 color = TextSecondary,
-                fontSize = 11.sp
+                fontSize = 13.sp
             )
         }
     }
@@ -247,11 +270,11 @@ private fun shareFile(context: Context, file: File) {
     try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/octet-stream"
+            type = if (file.extension == "glb") "model/gltf-binary" else "application/octet-stream"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Mesh'i paylaş"))
+        context.startActivity(Intent.createChooser(intent, "Modeli paylaş"))
     } catch (e: Exception) {
         e.printStackTrace()
     }

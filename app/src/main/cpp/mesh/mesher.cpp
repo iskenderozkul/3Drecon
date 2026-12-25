@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,18 @@
 #include "mesh/mc_tables.h"
 
 namespace recon {
+
+uint32_t nextStaticMeshVersion() {
+    // The live scanner and self-test can publish concurrently. The snapshot
+    // mutexes publish geometry, so only the ID allocation needs to be atomic.
+    static std::atomic<uint32_t> next{1};
+    uint32_t id;
+    do {
+        id = next.fetch_add(1, std::memory_order_relaxed);
+    } while (id == 0);  // Reserved for an empty GL cache, including on wrap.
+    return id;
+}
+
 namespace {
 
 constexpr int kCorner[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
@@ -584,10 +597,26 @@ void MeshBuilder::extractBlock(const VoxelHash& hash, const VoxelBlock& block,
     // Central-difference gradient of the smoothed field, in local grid units.
     // It depends only on the fused TSDF, so neighbouring blocks produce the
     // same normal for a shared voxel and a block seam is not shaded as a crease.
+    //
+    // A sample the integrator never wrote is left at its default tsdf of 1.0.
+    // Differencing that default against a measured value produced a slope of
+    // almost a whole truncation band across a single voxel, so every block
+    // border and every hole was shaded as a sharp crease or a spike. Only
+    // observed samples may enter the difference: a missing side becomes a
+    // half-weight one-sided estimate against the current sample, and an axis
+    // with no observed neighbour contributes nothing.
     auto gradAt = [&](int x, int y, int z) -> Vec3 {
-        return Vec3{fieldAt(x + 1, y, z).tsdf - fieldAt(x - 1, y, z).tsdf,
-                    fieldAt(x, y + 1, z).tsdf - fieldAt(x, y - 1, z).tsdf,
-                    fieldAt(x, y, z + 1).tsdf - fieldAt(x, y, z - 1).tsdf};
+        const FieldSample& centre = fieldAt(x, y, z);
+        const float base = centre.valid ? centre.tsdf : 0.f;
+        auto axis = [&](const FieldSample& lo, const FieldSample& hi) -> float {
+            if (lo.valid && hi.valid) return hi.tsdf - lo.tsdf;
+            if (hi.valid) return 0.5f * (hi.tsdf - base);
+            if (lo.valid) return 0.5f * (base - lo.tsdf);
+            return 0.f;
+        };
+        return Vec3{axis(fieldAt(x - 1, y, z), fieldAt(x + 1, y, z)),
+                    axis(fieldAt(x, y - 1, z), fieldAt(x, y + 1, z)),
+                    axis(fieldAt(x, y, z - 1), fieldAt(x, y, z + 1))};
     };
 
     std::unordered_map<uint32_t, uint32_t> edgeVertex;
@@ -730,7 +759,7 @@ void MeshBuilder::rebuildSnapshot() {
     // rule in extractBlock and by visibility carving.
     if (blockMeshes_.empty()) {
         auto empty = std::make_shared<MeshData>();
-        empty->version = ++version_;
+        empty->version = nextStaticMeshVersion();
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_ = std::move(empty);
         return;
@@ -744,7 +773,7 @@ void MeshBuilder::rebuildSnapshot() {
     }
     if (totalIndices == 0) {
         auto empty = std::make_shared<MeshData>();
-        empty->version = ++version_;
+        empty->version = nextStaticMeshVersion();
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_ = std::move(empty);
         return;
@@ -801,7 +830,7 @@ void MeshBuilder::rebuildSnapshot() {
 
     simplifyAdaptive(filtered->vertices, filtered->indices);
 
-    filtered->version = ++version_;
+    filtered->version = nextStaticMeshVersion();
     filtered->triangleCount = static_cast<uint32_t>(filtered->indices.size() / 3);
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -831,7 +860,7 @@ void MeshBuilder::pruneBlocks(const VoxelHash& hash) {
 void MeshBuilder::reset() {
     blockMeshes_.clear();
     auto data = std::make_shared<MeshData>();
-    data->version = ++version_;
+    data->version = nextStaticMeshVersion();
     std::lock_guard<std::mutex> lock(mutex_);
     snapshot_ = std::move(data);
 }

@@ -38,12 +38,14 @@ public:
     TangoRecon& operator=(const TangoRecon&) = delete;
 
     // maxDepth matches the deepest sample the engine feeds; ARCore starts
-    // extrapolating past ~6 m, so a larger ceiling only stores noise.
-    bool init(double resolution = 0.03, double maxDepth = 6.0);
-    // Rebuilds the volume with another profile. Kept for callers that need a
-    // different grid; the engine no longer switches mid-scan because that
-    // wiped everything captured so far.
-    void applyProfile(double resolution, double maxDepth);
+    // extrapolating past ~6 m, so a larger ceiling only stores noise. minDepth
+    // is lowered for macro scans so an object held close to the phone is not
+    // clipped away before it can be integrated.
+    bool init(double resolution = 0.03, double maxDepth = 6.0, double minDepth = 0.20);
+    // Rebuilds the volume with another profile. The engine calls this once at
+    // the start of a scan (before geometry exists) to switch to the close-range
+    // profile; calling it mid-scan would wipe everything captured so far.
+    void applyProfile(double resolution, double maxDepth, double minDepth = 0.20);
     double resolution() const { return resolution_; }
     bool ready() const { return context_ != nullptr; }
     void reset();
@@ -100,6 +102,29 @@ private:
     };
 
     bool publishLocked();
+    // Merges vertices that coincide across segment boundaries into single
+    // representatives and averages the incident face normals into the vertex
+    // normals, so a surface is one continuous, smoothly shaded mesh instead of
+    // a chain of independently shaded segments.
+    void weldMesh(MeshData& mesh);
+    // Closes short boundary rims (dropout tears, seams that welding could not
+    // merge) with a fan to the rim centroid. Same conservative rule the exporter
+    // applies, so the live preview and the exported file stay comparable.
+    void fillSmallHoles(MeshData& mesh);
+    // Drops debris: faces that form a component of their own that is both tiny
+    // and/or short (a floating fragment, a dropout tear that never closed) while
+    // the dominant component survives. Same rule the exporter applies, so live
+    // and exported meshes stay comparable.
+    void dropSmallBlobs(MeshData& mesh);
+    // Punches the high-frequency "spiky" noise out of the marching-cubes output
+    // with a Taubin (lambda|mu) pass. Vertices on the open boundary (silhouette /
+    // ripped edges) never move, so the outline stays exact while inner bumps
+    // collapse toward the surface.
+    void smoothMesh(MeshData& mesh);
+    // Rebuilds the vertex normals as the average of the incident face normals.
+    // Run after welding and after rim filling so faces added later update the
+    // neighbours they share.
+    void recomputeVertexNormals(MeshData& mesh);
     void clearSnapshot();
     void extractSegment(const std::array<int, 3>& key);
     // Drops the farthest cached cells when the cached surface exceeds the
@@ -109,8 +134,10 @@ private:
     void evictSegments();
 
     Tango3DR_ReconstructionContext context_ = nullptr;
+    int loggedUpdateFailures_ = 0;
     double resolution_ = 0.03;
     double maxDepth_ = 6.0;
+    double minDepth_ = 0.20;
     // Camera-space XYZC points (4 floats each), rebuilt for every integrated
     // frame from the filtered feed grid. The core applies the depth pose to
     // them, so they must not be pre-transformed into world coordinates.
@@ -127,6 +154,11 @@ private:
     // ran. Every fourth extraction comes from this end instead.
     std::deque<std::array<int, 3>> pendingFifo_;
     std::unordered_set<uint64_t> pendingSet_;
+    // Cells the backlog cap had to drop. They still exist in the core volume;
+    // re-queuing them when the live backlog drains is what heals a swept
+    // region instead of leaving it as a permanent hole until the user happens
+    // to aim at it again.
+    std::deque<std::array<int, 3>> deferred_;
     bool dirty_ = false;
     double lastPublishSeconds_ = 0.0;
 

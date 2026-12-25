@@ -73,6 +73,32 @@ class ScanLog(private val context: Context) {
         text.lineSequence().forEach { if (it.isNotBlank()) log(it) }
     }
 
+    /**
+     * Writes a standalone report next to the session logs. Used by the mesh
+     * self-test so its numbers can be pulled with adb without parsing a whole
+     * scan log. Only the newest [keep] reports are kept.
+     */
+    fun writeReport(prefix: String, text: String, keep: Int = 8): File? {
+        val dir = logDirectory(context)
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val target = File(dir, "${prefix}_$stamp.txt")
+        return try {
+            target.writeText(text)
+            val reports = dir.listFiles { f ->
+                f.isFile && f.name.startsWith("${prefix}_") && f.name.endsWith(".txt")
+            } ?: emptyArray()
+            if (reports.size > keep) {
+                reports.sortedBy { it.lastModified() }
+                    .take(reports.size - keep)
+                    .forEach { runCatching { it.delete() } }
+            }
+            target
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun stop(): File? {
         val out = writer
         val current = file

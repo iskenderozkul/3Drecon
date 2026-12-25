@@ -20,7 +20,7 @@ namespace {
 // AR mode draws the fused surface over the camera image. Half opacity keeps
 // the scan legible while the real object stays visible through it; modes 1-3
 // stay fully opaque because they are diagnostics, not the live overlay.
-constexpr float kOverlayAlpha = 0.5f;
+constexpr float kOverlayAlpha = 0.55f;
 constexpr float kDynamicAlpha = 0.85f;
 
 const char* kBackgroundVertex = R"(#version 300 es
@@ -98,11 +98,29 @@ void main() {
         fragColor = vec4(jet(t) * (0.45 + 0.55 * diffuse), 1.0);
         return;
     }
+    if (uMode == 5) {
+        fragColor = vec4(vColor.rgb * (0.32 + 0.68 * diffuse), uAlpha);
+        return;
+    }
+    if (uMode == 4) {
+        // Model viewer: opaque, lit from the viewer with a soft sky term.
+        float sky = 0.5 + 0.5 * n.y;
+        fragColor = vec4(vColor.rgb * (0.42 + 0.48 * diffuse + 0.18 * sky), 1.0);
+        return;
+    }
+    // Scanned surface has the colours of the room behind it, so colour alone
+    // does not show what is already captured. A 10 cm world grid does.
+    vec3 cell = vWorld * 10.0;
+    vec3 rate = max(fwidth(cell), vec3(1e-4));
+    vec3 line = abs(fract(cell - 0.5) - 0.5) / rate + step(0.75, abs(n)) * 100.0;
+    float grid = 1.0 - clamp(min(line.x, min(line.y, line.z)), 0.0, 1.0);
+    grid *= clamp(1.2 - 2.0 * max(rate.x, max(rate.y, rate.z)), 0.0, 1.0);
     // The surface sits over the live camera image, so it is drawn as a
     // depth-tested translucent layer: the nearest shell blends with the real
     // object behind it instead of hiding it like an opaque blanket.
     vec3 lit = vColor.rgb * (0.32 + 0.68 * diffuse);
-    fragColor = vec4(lit, uAlpha);
+    vec3 accent = vec3(0.25, 0.95, 0.85);
+    fragColor = vec4(mix(mix(lit, accent, 0.12), accent, grid * 0.8), max(uAlpha, grid * 0.9));
 }
 )";
 
@@ -440,7 +458,7 @@ void GLRenderer::drawDynamicMesh(const std::shared_ptr<const MeshData>& mesh,
     if (uploadedDynamicVersion_ != mesh->version) uploadDynamicMesh(*mesh);
     glUseProgram(meshProgram_);
     glUniformMatrix4fv(meshMvpLoc_, 1, GL_FALSE, mvp);
-    glUniform1i(meshModeLoc_, 0);
+    glUniform1i(meshModeLoc_, 5);
     glUniform1f(meshAlphaLoc_, kDynamicAlpha);
     glUniform3f(meshCamLoc_, cameraPos[0], cameraPos[1], cameraPos[2]);
     glBindVertexArray(dynamicVao_);
@@ -468,7 +486,8 @@ void GLRenderer::render(const float* view, const float* projection, int cameraTe
                         const float* backgroundUv, int width, int height, int mode,
                         const float* anchorPositions, int anchorCount,
                         const std::shared_ptr<const MeshData>& mesh,
-                        const std::shared_ptr<const MeshData>& dynamicMesh) {
+                        const std::shared_ptr<const MeshData>& dynamicMesh,
+                        bool cullBackFaces) {
     if (!initialized_ && !init()) return;
 
     glViewport(0, 0, width, height);
@@ -496,7 +515,10 @@ void GLRenderer::render(const float* view, const float* projection, int cameraTe
     cameraPos[1] = -(view[4] * view[12] + view[5] * view[13] + view[6] * view[14]);
     cameraPos[2] = -(view[8] * view[12] + view[9] * view[13] + view[10] * view[14]);
 
+    // Walls face the room, so hiding back faces opens it like a doll's house.
+    if (cullBackFaces) glEnable(GL_CULL_FACE);
     drawMesh(mesh, mode, vp.m, cameraPos);
+    glDisable(GL_CULL_FACE);
     drawDynamicMesh(dynamicMesh, vp.m, cameraPos);
     // Anchor markers are UI, not geometry: depth-testing them buries the ring
     // inside the fused surface the anchor was placed on, so the user sees

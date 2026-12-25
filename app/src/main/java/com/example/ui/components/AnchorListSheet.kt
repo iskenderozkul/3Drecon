@@ -58,7 +58,7 @@ fun AnchorListSheet(
                 .padding(horizontal = 24.dp, vertical = 16.dp)
         ) {
             Text(
-                text = "Spatial AR Anchors (${anchors.size})",
+                text = "İşaretler (${anchors.size})",
                 color = TextPrimary,
                 fontSize = 18.sp,
                 style = MaterialTheme.typography.titleLarge
@@ -74,7 +74,7 @@ fun AnchorListSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "No anchors added yet.\nTap 'Anchor' in the bottom toolbar to place spatial markers.",
+                        text = "Henüz işaret yok.\nEkranın ortasını bir yüzeye getirip İşaret'e dokun.",
                         color = TextSecondary,
                         fontSize = 13.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -118,7 +118,7 @@ fun AnchorListSheet(
                                 )
                                 Text(
                                     text = String.format(
-                                        "X: %.2f, Y: %.2f, Z: %.2f m",
+                                        "X %.2f · Y %.2f · Z %.2f m",
                                         anchor.x,
                                         anchor.y,
                                         anchor.z
@@ -130,7 +130,7 @@ fun AnchorListSheet(
                             IconButton(onClick = { onRemoveAnchor(anchor.id) }) {
                                 Icon(
                                     imageVector = Icons.Default.Delete,
-                                    contentDescription = "Remove Anchor",
+                                    contentDescription = "İşareti sil",
                                     tint = RoseError
                                 )
                             }

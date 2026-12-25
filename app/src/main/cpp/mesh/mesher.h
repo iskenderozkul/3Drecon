@@ -24,6 +24,9 @@ struct MeshData {
     uint32_t triangleCount = 0;
 };
 
+// GL caches static geometry by version across both Tango and TSDF.
+uint32_t nextStaticMeshVersion();
+
 struct BlockMesh {
     std::vector<MeshVertex> vertices;
     std::vector<uint32_t> indices;
@@ -57,7 +60,6 @@ private:
     std::unordered_map<uint64_t, BlockMesh> blockMeshes_;
     mutable std::mutex mutex_;
     std::shared_ptr<MeshData> snapshot_ = std::make_shared<MeshData>();
-    uint32_t version_ = 1;
 };
 
 }  // namespace recon
